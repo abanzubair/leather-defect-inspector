@@ -1,0 +1,363 @@
+"""End-to-end unit and integration tests for the experiments/ leather inspection pipeline."""
+
+from __future__ import annotations
+
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+import cv2
+import numpy as np
+from PIL import Image
+
+from experiments.core import load_rgb_image
+from experiments.core.schema import (
+    DefectProposal,
+    HideSegmentationResult,
+    InspectionResult,
+    RefinedDefect,
+)
+from experiments.pipelines.run_hybrid import HybridPipeline, VALID_PRESETS, _compute_usable_pct
+from experiments.stages.layer0_hide import LabBaselineHideSegmenter, detect_topological_holes
+from experiments.stages.layer2_refine import fuse_and_filter, normalize_defect_label
+
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SAMPLE_DIR = REPO_ROOT / "sample_images"
+
+
+def _make_synthetic_hide_with_cutout(
+    h: int = 256, w: int = 320
+) -> tuple[np.ndarray, HideSegmentationResult]:
+    """Create a synthetic warm-brown leather sheet on bright white backing with one cutout."""
+    rgb = np.full((h, w, 3), 240, dtype=np.uint8)
+    # Leather rectangle [30:226, 40:280]
+    rgb[30:226, 40:280] = (120, 75, 45)
+    # Circular through-hole exposing white backing at center (160, 128), radius 16
+    yy, xx = np.ogrid[:h, :w]
+    hole = ((xx - 160) ** 2 + (yy - 128) ** 2) <= 16**2
+    rgb[hole] = (242, 242, 242)
+
+    silhouette = np.zeros((h, w), dtype=np.uint8)
+    silhouette[30:226, 40:280] = 1
+    hide_mask = silhouette.copy()
+    hide_mask[hole] = 0
+
+    hide = HideSegmentationResult(
+        hide_mask=hide_mask,
+        silhouette_mask=silhouette,
+        hole_candidates_mask=hole.astype(np.uint8),
+        is_full_frame=False,
+        method="synthetic_hide",
+        confidence=0.99,
+    )
+    return rgb, hide
+
+
+class TestLayer0HideAndTopology(unittest.TestCase):
+    def test_lab_baseline_full_frame_and_dark_sheet(self) -> None:
+        seg = LabBaselineHideSegmenter()
+        try:
+            if (SAMPLE_DIR / "mvtec_good.png").exists():
+                mvtec_rgb = load_rgb_image(SAMPLE_DIR / "mvtec_good.png")
+                res = seg.segment(mvtec_rgb)
+                self.assertTrue(res.is_full_frame)
+                self.assertEqual(res.hide_mask.shape, mvtec_rgb.shape[:2])
+                self.assertGreater(int(np.count_nonzero(res.silhouette_mask)), 0)
+
+            if (SAMPLE_DIR / "test4.png").exists():
+                test4_rgb = load_rgb_image(SAMPLE_DIR / "test4.png")
+                res4 = seg.segment(test4_rgb)
+                holes4 = detect_topological_holes(test4_rgb, res4)
+                self.assertEqual(
+                    len(holes4),
+                    0,
+                    f"Expected 0 fake topological holes on clean test4.png, got {len(holes4)}",
+                )
+        finally:
+            seg.unload()
+
+    def test_topological_hole_detection_synthetic_and_concrete(self) -> None:
+        rgb, hide = _make_synthetic_hide_with_cutout()
+        holes = detect_topological_holes(rgb, hide)
+        self.assertGreaterEqual(len(holes), 1)
+        self.assertEqual(holes[0].label, "hole")
+        self.assertEqual(holes[0].source, "topology_hole")
+        self.assertIsNotNone(holes[0].prompt_point_xy)
+        px, py = holes[0].prompt_point_xy
+        self.assertTrue(hide.hole_candidates_mask[int(round(py)), int(round(px))] > 0)
+
+        if (SAMPLE_DIR / "concrete.webp").exists():
+            seg = LabBaselineHideSegmenter()
+            try:
+                concrete_rgb = load_rgb_image(SAMPLE_DIR / "concrete.webp")
+                concrete_hide = seg.segment(concrete_rgb)
+                concrete_holes = detect_topological_holes(concrete_rgb, concrete_hide)
+                self.assertGreaterEqual(len(concrete_holes), 1)
+                for h_prop in concrete_holes:
+                    self.assertEqual(h_prop.label, "hole")
+                    self.assertEqual(h_prop.source, "topology_hole")
+            finally:
+                seg.unload()
+
+
+class TestLayer2FusionGate(unittest.TestCase):
+    def test_label_normalization_and_arbitration(self) -> None:
+        self.assertEqual(normalize_defect_label("poke"), "hole")
+        self.assertEqual(normalize_defect_label("tear"), "cut")
+        self.assertEqual(normalize_defect_label("scuff"), "scratch")
+        self.assertEqual(normalize_defect_label("adhesive"), "glue")
+        self.assertEqual(normalize_defect_label("stain"), "color")
+        self.assertEqual(normalize_defect_label("crease"), "fold")
+
+        rgb, hide = _make_synthetic_hide_with_cutout()
+        h, w = rgb.shape[:2]
+
+        # 1) Topology hole beats rfdetr glue on the same cutout.
+        hole_mask = hide.hole_candidates_mask.copy()
+        p_topo = DefectProposal(
+            box_xyxy=(144.0, 112.0, 176.0, 144.0),
+            score=0.90,
+            label="hole",
+            source="topology_hole",
+            mask=hole_mask,
+            prompt_point_xy=(160.0, 128.0),
+        )
+        p_rf_glue = DefectProposal(
+            box_xyxy=(142.0, 110.0, 178.0, 146.0),
+            score=0.82,
+            label="glue",
+            source="rfdetr",
+            mask=hole_mask,
+        )
+
+        # 2) Strong contrast scratch on leather surface (sam3 vs rfdetr fold).
+        scratch_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.line(scratch_mask, (70, 75), (130, 75), 1, thickness=4)
+        rgb[scratch_mask > 0] = (230, 215, 195)
+        p_sam3_scratch = DefectProposal(
+            box_xyxy=(68.0, 72.0, 132.0, 79.0),
+            score=0.78,
+            label="scratch",
+            source="sam3",
+            mask=scratch_mask,
+        )
+        p_rf_fold = DefectProposal(
+            box_xyxy=(68.0, 71.0, 132.0, 80.0),
+            score=0.72,
+            label="fold",
+            source="rfdetr",
+            mask=scratch_mask,
+        )
+
+        # 3) Low-contrast single-source edge false positive near hide border should be suppressed.
+        border_fp_mask = np.zeros((h, w), dtype=np.uint8)
+        border_fp_mask[31:38, 42:72] = 1
+        p_edge_fp = DefectProposal(
+            box_xyxy=(42.0, 31.0, 72.0, 38.0),
+            score=0.25,
+            label="fold",
+            source="rfdetr",
+            mask=border_fp_mask,
+        )
+
+        amap = np.zeros((h, w), dtype=np.float32)
+        amap[hole_mask > 0] = 0.85
+        amap[scratch_mask > 0] = 0.72
+
+        defects = fuse_and_filter(
+            rgb,
+            [p_topo, p_rf_glue, p_sam3_scratch, p_rf_fold, p_edge_fp],
+            hide,
+            anomaly_map=amap,
+        )
+        labels = [d.label for d in defects]
+        self.assertIn("hole", labels)
+        self.assertIn("scratch", labels)
+        self.assertNotIn("glue", labels)
+        self.assertNotIn("fold", labels)
+        self.assertEqual(len(defects), 2)
+        for d in defects:
+            self.assertGreater(d.area_px, 0)
+            self.assertGreaterEqual(len(d.waypoints_px), 2)
+
+    def test_c_shaped_centroid_inside_mask_and_empty_inputs(self) -> None:
+        h, w = 256, 256
+        rgb = np.full((h, w, 3), 110, dtype=np.uint8)
+        sil = np.ones((h, w), dtype=np.uint8)
+        hide = HideSegmentationResult(
+            hide_mask=sil,
+            silhouette_mask=sil,
+            hole_candidates_mask=np.zeros((h, w), dtype=np.uint8),
+            is_full_frame=True,
+            method="synthetic_full",
+        )
+        self.assertEqual(fuse_and_filter(rgb, [], hide), [])
+
+        # Create high-contrast C-shape (~5.2% of hide) whose bounding-box center is empty.
+        c_mask = np.zeros((h, w), dtype=np.uint8)
+        c_mask[24:104, 24:44] = 1
+        c_mask[24:44, 24:90] = 1
+        c_mask[84:104, 24:90] = 1
+        rgb[c_mask > 0] = (240, 240, 240)
+
+        prop = DefectProposal(
+            box_xyxy=(24.0, 24.0, 90.0, 104.0),
+            score=0.92,
+            label="cut",
+            source="sam3",
+            mask=c_mask,
+        )
+        amap = np.zeros((h, w), dtype=np.float32)
+        amap[c_mask > 0] = 0.90
+        defects = fuse_and_filter(rgb, [prop], hide, anomaly_map=amap)
+        self.assertEqual(len(defects), 1)
+        cx, cy = defects[0].centroid_px
+        self.assertGreater(
+            int(defects[0].mask[int(round(cy)), int(round(cx))]),
+            0,
+            f"Centroid {(cx, cy)} must lie inside the C-shaped defect mask",
+        )
+
+
+class TestHybridPipelineE2E(unittest.TestCase):
+    def test_invalid_preset_raises(self) -> None:
+        self.assertEqual(VALID_PRESETS, ("ungated", "sam2_sam3", "sam3_hybrid", "fast_anomaly"))
+        with self.assertRaises(ValueError):
+            HybridPipeline(preset="nonexistent_preset", device="cpu")
+
+    def test_end_to_end_pipeline_with_stubbed_models_and_json_export(self) -> None:
+        rgb, hide = _make_synthetic_hide_with_cutout()
+        h, w = rgb.shape[:2]
+        # Paint a clear bright cut on the hide so fusion gate accepts it.
+        cut_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.line(cut_mask, (80, 175), (150, 175), 1, thickness=5)
+        rgb[cut_mask > 0] = (245, 240, 235)
+
+        amap = np.zeros((h, w), dtype=np.float32)
+        amap[hide.hole_candidates_mask > 0] = 0.88
+        amap[cut_mask > 0] = 0.82
+
+        cut_prop = DefectProposal(
+            box_xyxy=(78.0, 172.0, 152.0, 179.0),
+            score=0.86,
+            label="cut",
+            source="rfdetr",
+            mask=cut_mask,
+            prompt_point_xy=(115.0, 175.0),
+        )
+        dino_prop = DefectProposal(
+            box_xyxy=(76.0, 170.0, 154.0, 181.0),
+            score=0.80,
+            label="surface_anomaly",
+            source="dinov2_anomaly",
+            mask=cut_mask,
+            prompt_point_xy=(115.0, 175.0),
+        )
+        gd_prop = DefectProposal(
+            box_xyxy=(78.0, 171.0, 152.0, 180.0),
+            score=0.74,
+            label="cut",
+            source="grounding_dino",
+        )
+
+        unloaded: list[str] = []
+
+        class _StubHide:
+            def segment(self, img: np.ndarray) -> HideSegmentationResult:
+                return hide
+
+            def unload(self) -> None:
+                unloaded.append("hide")
+
+        class _StubDINO:
+            def score_map(
+                self, img: np.ndarray, hide_res: HideSegmentationResult
+            ) -> tuple[np.ndarray, list[DefectProposal]]:
+                return amap, [dino_prop]
+
+            def unload(self) -> None:
+                unloaded.append("dinov2")
+
+        class _StubRFDETR:
+            def propose(
+                self, img: np.ndarray, hide_res: HideSegmentationResult
+            ) -> list[DefectProposal]:
+                return [cut_prop]
+
+            def unload(self) -> None:
+                unloaded.append("rfdetr")
+
+        class _StubGDINO:
+            def propose(
+                self, img: np.ndarray, hide_res: HideSegmentationResult
+            ) -> list[DefectProposal]:
+                return [gd_prop]
+
+            def unload(self) -> None:
+                unloaded.append("grounding_dino")
+
+        class _StubRefiner:
+            def refine(
+                self,
+                img: np.ndarray,
+                props: list[DefectProposal],
+                hide_res: HideSegmentationResult,
+            ) -> list[DefectProposal]:
+                return props
+
+            def unload(self) -> None:
+                unloaded.append("sam2_refine")
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            img_path = Path(tmpdir) / "synthetic_hide.png"
+            Image.fromarray(rgb, mode="RGB").save(img_path)
+
+            pipe = HybridPipeline(preset="ungated", device="cpu")
+            with (
+                patch.object(pipe, "_make_hide_segmenter", return_value=_StubHide()),
+                patch.object(pipe, "_make_dinov2", return_value=_StubDINO()),
+                patch.object(pipe, "_make_rfdetr", return_value=_StubRFDETR()),
+                patch.object(pipe, "_make_grounding_dino", return_value=_StubGDINO()),
+                patch.object(pipe, "_make_sam2_refiner", return_value=_StubRefiner()),
+            ):
+                results = pipe.run([img_path], stage_batching=True)
+
+            self.assertEqual(len(results), 1)
+            res = results[0]
+            self.assertIsInstance(res, InspectionResult)
+            self.assertEqual(res.image_shape, (h, w))
+            self.assertEqual(
+                unloaded,
+                ["hide", "dinov2", "rfdetr", "grounding_dino", "sam2_refine"],
+            )
+            self.assertIsNotNone(res.anomaly_map)
+            self.assertEqual(res.anomaly_map.shape, (h, w))
+
+            defect_labels = {d.label for d in res.defects}
+            self.assertIn("hole", defect_labels)
+            self.assertIn("cut", defect_labels)
+            self.assertTrue(all(isinstance(d, RefinedDefect) for d in res.defects))
+            self.assertGreater(res.usable_leather_pct, 80.0)
+            self.assertLess(res.usable_leather_pct, 100.0)
+            self.assertEqual(
+                round(_compute_usable_pct(hide, res.defects), 4),
+                round(res.usable_leather_pct, 4),
+            )
+
+            # JSON export round-trip check
+            out_json = Path(tmpdir) / "inspection.json"
+            payload = res.to_dict()
+            out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            parsed = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(parsed["image_shape"], [h, w])
+            self.assertEqual(parsed["defect_count"], len(res.defects))
+            self.assertIn("layer0_hide", parsed["stage_timings_ms"])
+            self.assertIn("layer2_fusion_gate", parsed["stage_timings_ms"])
+            self.assertIsNotNone(parsed["anomaly_map"])
+
+
+if __name__ == "__main__":
+    unittest.main()

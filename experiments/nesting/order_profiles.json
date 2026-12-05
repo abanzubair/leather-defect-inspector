@@ -1,0 +1,99 @@
+{
+  "profiles": [
+    {
+      "order_id": "ORD-AUTO-001",
+      "profile_key": "automotive_seating",
+      "grade_name": "Automotive Seating (Strict)",
+      "critical_area_px": 10000.0,
+      "major_ratio": 0.4,
+      "minor_ratio": 0.1,
+      "edge_clearance_px": 60,
+      "max_defect_density": 0.05,
+      "variance_tolerance": 0.008,
+      "min_quality_score": 0.95,
+      "severity_penalties": {
+        "acceptable": 0.05,
+        "minor": 0.6,
+        "major": 2.0,
+        "critical": 5.0
+      },
+      "uncertainty_weight": 2.0,
+      "strict_classes": [
+        "hole",
+        "cut",
+        "poke"
+      ],
+      "description": "Strictest OEM seating tolerance: low variance saturation so ambiguous regions are avoided."
+    },
+    {
+      "order_id": "ORD-FURN-002",
+      "profile_key": "furniture_upholstery",
+      "grade_name": "Furniture Upholstery",
+      "critical_area_px": 25000.0,
+      "major_ratio": 0.4,
+      "minor_ratio": 0.1,
+      "edge_clearance_px": 40,
+      "max_defect_density": 0.1,
+      "variance_tolerance": 0.015,
+      "min_quality_score": 0.9,
+      "severity_penalties": {
+        "acceptable": 0.0,
+        "minor": 0.35,
+        "major": 1.5,
+        "critical": 4.0
+      },
+      "uncertainty_weight": 1.25,
+      "strict_classes": [
+        "hole",
+        "cut"
+      ],
+      "description": "High-grade upholstery: excludes confirmed critical/major flaws with moderate uncertainty tolerance."
+    },
+    {
+      "order_id": "ORD-FASH-003",
+      "profile_key": "fashion_goods",
+      "grade_name": "Fashion Goods",
+      "critical_area_px": 45000.0,
+      "major_ratio": 0.4,
+      "minor_ratio": 0.1,
+      "edge_clearance_px": 25,
+      "max_defect_density": 0.18,
+      "variance_tolerance": 0.035,
+      "min_quality_score": 0.82,
+      "severity_penalties": {
+        "acceptable": 0.0,
+        "minor": 0.15,
+        "major": 1.0,
+        "critical": 3.5
+      },
+      "uncertainty_weight": 0.75,
+      "strict_classes": [
+        "hole"
+      ],
+      "description": "Moderate leather goods grade: permits graduated placement over low-variance minor marks."
+    },
+    {
+      "order_id": "ORD-FOOT-004",
+      "profile_key": "footwear_lining",
+      "grade_name": "Footwear Lining (Permissive)",
+      "critical_area_px": 70000.0,
+      "major_ratio": 0.4,
+      "minor_ratio": 0.1,
+      "edge_clearance_px": 15,
+      "max_defect_density": 0.25,
+      "variance_tolerance": 0.065,
+      "min_quality_score": 0.7,
+      "severity_penalties": {
+        "acceptable": 0.0,
+        "minor": 0.05,
+        "major": 0.6,
+        "critical": 2.5
+      },
+      "uncertainty_weight": 0.25,
+      "strict_classes": [
+        "hole"
+      ],
+      "description": "Permissive lining grade: prioritizes material yield while excluding critical through-holes."
+    }
+  ]
+}

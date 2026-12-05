@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="color-scheme" content="light">
+  <title>Leather Defect Plotter</title>
+  <link rel="stylesheet" href="/static/styles.css?v=3">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-title">
+      <h1>Leather Defect Plotter</h1>
+      <p class="subtitle">Stop belt &rarr; Inspect hide &rarr; Export G-code for plotter</p>
+    </div>
+    <div class="topbar-right">
+      <span id="device-badge" class="pill">Device: --</span>
+      <span id="cal-badge" class="pill">Scale: --</span>
+      <span id="models-badge" class="pill">Models: none</span>
+      <button type="button" id="unload-models-btn" class="btn compact" disabled>Unload Models</button>
+      <span id="status-live" class="status-pill" role="status" aria-live="polite">Ready</span>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <!-- LEFT SIDEBAR -->
+    <aside class="sidebar" aria-label="Controls">
+      <form id="inspect-form" class="card" novalidate>
+        <h2>1. Capture &amp; Model</h2>
+
+        <div class="tabs" role="tablist" aria-label="Image source">
+          <button type="button" role="tab" id="src-tab-sample" aria-selected="true" data-source-mode="sample">Sample</button>
+          <button type="button" role="tab" id="src-tab-upload" aria-selected="false" data-source-mode="upload">Upload</button>
+          <button type="button" role="tab" id="src-tab-camera" aria-selected="false" data-source-mode="camera">Camera</button>
+        </div>
+
+        <div id="src-panel-sample" role="tabpanel" aria-labelledby="src-tab-sample">
+          <div class="field">
+            <label for="sample-select">Sample hide</label>
+            <select id="sample-select" name="sample_path"></select>
+          </div>
+          <button type="button" id="load-sample-btn" hidden>Preview</button>
+        </div>
+
+        <div id="src-panel-upload" role="tabpanel" aria-labelledby="src-tab-upload" hidden>
+          <div class="field">
+            <label for="image-file">Upload stopped-belt image</label>
+            <input type="file" id="image-file" name="image" accept="image/png,image/jpeg,image/webp,image/avif,image/bmp">
+          </div>
+        </div>
+
+        <div id="src-panel-camera" role="tabpanel" aria-labelledby="src-tab-camera" hidden>
+          <video id="webcam-video" autoplay playsinline muted></video>
+          <p id="camera-hint" class="hint">Start browser camera or grab USB camera index.</p>
+          <div class="row-2">
+            <button type="button" id="start-webcam-btn" class="btn">Start Cam</button>
+            <button type="button" id="capture-webcam-btn" class="btn">Capture</button>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="cv-cam-index">USB index</label>
+              <input type="number" id="cv-cam-index" min="0" max="16" step="1" value="0">
+            </div>
+            <div class="field align-end">
+              <button type="button" id="grab-cv-cam-btn" class="btn">Grab USB</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="preset-select">Detection preset</label>
+          <select id="preset-select" name="preset"></select>
+          <p id="preset-desc" class="hint"></p>
+        </div>
+
+        <div class="field">
+          <label for="hide-method-select">Hide isolation</label>
+          <select id="hide-method-select" name="hide_method"></select>
+        </div>
+
+        <details class="more">
+          <summary>Advanced model options</summary>
+          <div class="field">
+            <label for="reference-file">Clean reference hide (optional)</label>
+            <input type="file" id="reference-file" name="reference_image" accept="image/png,image/jpeg,image/webp,image/avif,image/bmp">
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="rfdetr-conf">RF-DETR conf</label>
+              <input type="number" id="rfdetr-conf" step="0.05" min="0.05" max="0.95" placeholder="0.20">
+            </div>
+            <div class="field">
+              <label for="dinov2-thresh">DINOv2 thresh</label>
+              <input type="number" id="dinov2-thresh" step="0.05" min="0.10" max="0.95" placeholder="0.55">
+            </div>
+            <div class="field">
+              <label for="sam3-thresh">SAM 3 thresh</label>
+              <input type="number" id="sam3-thresh" step="0.05" min="0.10" max="0.95" placeholder="0.30">
+            </div>
+            <div class="field">
+              <label for="fusion-conf">Fusion min conf</label>
+              <input type="number" id="fusion-conf" step="0.05" min="0.10" max="0.95" placeholder="0.45">
+            </div>
+          </div>
+        </details>
+
+        <button type="submit" id="run-inspect-btn" class="btn primary full">
+          Inspect &amp; Generate G-Code
+        </button>
+      </form>
+
+      <form id="calibration-form" class="card" novalidate>
+        <h2>2. Plotter &amp; Belt Offset</h2>
+        <div class="row-2">
+          <div class="field">
+            <label for="cal-px-per-mm">Scale (px/mm)</label>
+            <input type="number" id="cal-px-per-mm" step="0.05" min="0.05" required value="2.0">
+          </div>
+          <div class="field">
+            <label for="cal-belt-dx">Belt &Delta;X (mm)</label>
+            <input type="number" id="cal-belt-dx" step="0.5" required value="0">
+          </div>
+          <div class="field">
+            <label for="cal-belt-dy">Belt &Delta;Y (mm)</label>
+            <input type="number" id="cal-belt-dy" step="0.5" required value="0">
+          </div>
+          <div class="field">
+            <label for="cal-bed-w">Bed Width (mm)</label>
+            <input type="number" id="cal-bed-w" step="1" min="10" required value="600">
+          </div>
+          <div class="field">
+            <label for="cal-bed-h">Bed Height (mm)</label>
+            <input type="number" id="cal-bed-h" step="1" min="10" required value="600">
+          </div>
+        </div>
+
+        <details class="more">
+          <summary>Origin, axes, homography &amp; belt mask</summary>
+          <div class="row-2">
+            <div class="field">
+              <label for="cal-plot-ox">Plotter X offset (mm)</label>
+              <input type="number" id="cal-plot-ox" step="0.5" required value="0">
+            </div>
+            <div class="field">
+              <label for="cal-plot-oy">Plotter Y offset (mm)</label>
+              <input type="number" id="cal-plot-oy" step="0.5" required value="0">
+            </div>
+          </div>
+          <div class="checks">
+            <label><input type="checkbox" id="cal-swap-xy"> Swap X/Y</label>
+            <label><input type="checkbox" id="cal-flip-x"> Flip X</label>
+            <label><input type="checkbox" id="cal-flip-y"> Flip Y</label>
+          </div>
+          <div class="row-2">
+            <div class="field">
+              <label for="homog-w-mm">Target W (mm)</label>
+              <input type="number" id="homog-w-mm" step="1" min="1" value="300">
+            </div>
+            <div class="field">
+              <label for="homog-h-mm">Target H (mm)</label>
+              <input type="number" id="homog-h-mm" step="1" min="1" value="200">
+            </div>
+          </div>
+          <div class="row-2">
+            <button type="button" id="pick-homog-btn" class="btn">4-Pt Homography</button>
+            <button type="button" id="clear-homog-btn" class="btn">Clear Homog</button>
+          </div>
+          <p id="homog-status" class="hint">Homography: off</p>
+          <div class="row-2">
+            <button type="button" id="pick-roi-btn" class="btn">Belt ROI (4 pts)</button>
+            <button type="button" id="pick-bg-btn" class="btn">Pick Belt Color</button>
+          </div>
+          <div class="field">
+            <label for="empty-belt-file">Empty belt photo</label>
+            <input type="file" id="empty-belt-file" accept="image/png,image/jpeg,image/webp,image/avif,image/bmp">
+          </div>
+          <p id="belt-cal-status" class="hint">Empty belt: not set</p>
+        </details>
+
+        <div class="row-2">
+          <button type="submit" class="btn primary">Save</button>
+          <button type="button" id="reset-cal-btn" class="btn">Reset</button>
+        </div>
+      </form>
+
+      <form id="gcode-form" class="card" novalidate>
+        <h2>3. G-Code Options</h2>
+        <div class="field">
+          <label for="gc-pen-mode">Pen / tool mode</label>
+          <select id="gc-pen-mode">
+            <option value="z_axis">Z-Axis (G0 Z_up / G1 Z_down)</option>
+            <option value="servo_m3">Servo / Relay (M3 S / M5)</option>
+            <option value="laser_m3">Laser / Solenoid (M3 S / M5)</option>
+          </select>
+        </div>
+        <div class="row-2">
+          <div class="field">
+            <label for="gc-mark-style">Mark style</label>
+            <select id="gc-mark-style">
+              <option value="outline">Outline</option>
+              <option value="outline_and_centroid">Outline + X</option>
+              <option value="crosshair">Crosshair (X)</option>
+              <option value="circle">Circle</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="gc-margin">Margin (mm)</label>
+            <input type="number" id="gc-margin" step="0.5" min="-5" max="50" value="2.0">
+          </div>
+        </div>
+
+        <details class="more">
+          <summary>Feedrates, Z/S &amp; path tuning</summary>
+          <div class="row-2">
+            <div class="field">
+              <label for="gc-circle-r">Cross / Circle (mm)</label>
+              <input type="number" id="gc-circle-r" step="1" min="2" max="100" value="10.0">
+            </div>
+            <div class="field">
+              <label for="gc-travel-feed">Rapid (mm/min)</label>
+              <input type="number" id="gc-travel-feed" step="100" min="50" value="3000">
+            </div>
+            <div class="field">
+              <label for="gc-mark-feed">Mark (mm/min)</label>
+              <input type="number" id="gc-mark-feed" step="100" min="50" value="1200">
+            </div>
+            <div class="field">
+              <label for="gc-z-up">Z Up / S Off</label>
+              <input type="number" id="gc-z-up" step="0.5" value="5.0">
+            </div>
+            <div class="field">
+              <label for="gc-z-down">Z Down / S On</label>
+              <input type="number" id="gc-z-down" step="0.5" value="0.0">
+            </div>
+          </div>
+          <div class="checks">
+            <label><input type="checkbox" id="gc-opt-order" checked> Shortest path</label>
+            <label><input type="checkbox" id="gc-clamp-bed" checked> Clamp to bed</label>
+            <label><input type="checkbox" id="gc-return-home" checked> Return X0 Y0</label>
+          </div>
+        </details>
+
+        <button type="button" id="regen-gcode-btn" class="btn full">Update G-Code</button>
+      </form>
+    </aside>
+
+    <!-- RIGHT WORKSPACE -->
+    <section class="main-panel" aria-label="Results">
+      <div class="summary-bar card">
+        <div><span class="meta-label">Status</span><strong id="kpi-status">--</strong></div>
+        <div><span class="meta-label">Defects</span><strong id="kpi-defects">0</strong></div>
+        <div><span class="meta-label">Usable</span><strong id="kpi-usable">--</strong></div>
+        <div><span class="meta-label">Hide</span><strong id="kpi-hide">--</strong></div>
+        <div><span class="meta-label">Time / Mem</span><strong id="kpi-perf">--</strong></div>
+      </div>
+
+      <div class="card viewer-card">
+        <div class="viewer-bar">
+          <div class="tabs" role="tablist" aria-label="Result views">
+            <button type="button" role="tab" id="view-tab-hud" aria-selected="true" data-view="hud">Inspection</button>
+            <button type="button" role="tab" id="view-tab-anomaly" aria-selected="false" data-view="anomaly">Anomaly Map</button>
+            <button type="button" role="tab" id="view-tab-toolpath" aria-selected="false" data-view="toolpath">Plotter Bed</button>
+            <button type="button" role="tab" id="view-tab-gcode" aria-selected="false" data-view="gcode">G-Code</button>
+            <button type="button" role="tab" id="view-tab-nesting" aria-selected="false" data-view="nesting">Order Nesting</button>
+          </div>
+          <div class="actions">
+            <button type="button" id="download-gcode-btn" class="btn primary" disabled>Download .gcode</button>
+            <button type="button" id="copy-gcode-btn" class="btn" disabled>Copy</button>
+            <button type="button" id="download-json-btn" class="btn" disabled>JSON</button>
+          </div>
+        </div>
+
+        <div id="view-panel-hud" role="tabpanel" aria-labelledby="view-tab-hud">
+          <div id="canvas-pick-banner" class="pick-banner" hidden>
+            <span id="canvas-pick-text">Click points on the image…</span>
+            <button type="button" id="cancel-pick-btn" class="btn">Cancel</button>
+          </div>
+          <div class="stage">
+            <canvas id="camera-canvas"></canvas>
+          </div>
+        </div>
+
+        <div id="view-panel-anomaly" role="tabpanel" aria-labelledby="view-tab-anomaly" hidden>
+          <div class="stage">
+            <img id="anomaly-img" alt="DINOv2 Anomaly Heatmap" hidden>
+            <p id="anomaly-empty" class="hint">Run a hybrid preset to view the anomaly heatmap.</p>
+          </div>
+        </div>
+
+        <div id="view-panel-toolpath" role="tabpanel" aria-labelledby="view-tab-toolpath" hidden>
+          <p id="toolpath-summary" class="hint">No toolpath generated yet.</p>
+          <div class="stage">
+            <canvas id="plotter-canvas" width="900" height="580"></canvas>
+          </div>
+        </div>
+
+        <div id="view-panel-gcode" role="tabpanel" aria-labelledby="view-tab-gcode" hidden>
+          <p id="gcode-stats-text" class="hint">Run inspection to generate G-code.</p>
+          <textarea id="gcode-output" readonly aria-label="Generated G-code" spellcheck="false"></textarea>
+        </div>
+
+        <div id="view-panel-nesting" role="tabpanel" aria-labelledby="view-tab-nesting" hidden>
+          <div class="nesting-controls">
+            <div class="field">
+              <label for="nesting-mode-select">View Mode</label>
+              <select id="nesting-mode-select">
+                <option value="compare">Compare Two Orders</option>
+                <option value="single">Single Order Only</option>
+              </select>
+            </div>
+            <div class="field">
+              <label id="nesting-strict-label" for="nesting-strict-select">Strict Order ID</label>
+              <select id="nesting-strict-select"></select>
+            </div>
+            <div class="field" id="nesting-permissive-wrap">
+              <label for="nesting-permissive-select">Permissive Order ID</label>
+              <select id="nesting-permissive-select"></select>
+            </div>
+            <div class="field">
+              <label for="nesting-passes">MC Passes (N)</label>
+              <input type="number" id="nesting-passes" min="1" max="20" step="1" value="6">
+            </div>
+            <div class="field">
+              <label for="nesting-dropout-p">Dropout (p)</label>
+              <input type="number" id="nesting-dropout-p" min="0" max="0.4" step="0.01" value="0.06">
+            </div>
+            <div class="field align-end">
+              <button type="button" id="run-nesting-btn" class="btn primary">Compare Orders</button>
+            </div>
+          </div>
+          <div id="nesting-view-switch" class="nesting-switch" hidden>
+            <span class="meta-label">Show:</span>
+            <button type="button" class="btn compact" data-nesting-view="grid" aria-pressed="true">2&times;2 Comparison</button>
+            <button type="button" class="btn compact" id="nesting-only-strict-btn" data-nesting-view="strict" aria-pressed="false">Strict Only</button>
+            <button type="button" class="btn compact" id="nesting-only-perm-btn" data-nesting-view="permissive" aria-pressed="false">Permissive Only</button>
+          </div>
+          <p id="nesting-summary" class="hint">Compare two production order grade profiles or inspect a single order using N-pass MC-Dropout variance.</p>
+          <div class="stage">
+            <img id="nesting-img" alt="Order-Keyed Uncertainty Nesting Comparison" hidden>
+            <p id="nesting-empty" class="hint">Click "Compare Orders" to run MC-Dropout variance estimation and side-by-side placement.</p>
+          </div>
+          <div tabindex="0" role="region" aria-labelledby="nesting-table-caption" class="table-wrap nesting-table-wrap">
+            <table>
+              <caption id="nesting-table-caption">Candidate Placement Scores (Strict vs. Permissive)</caption>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Region</th>
+                  <th>Box (px)</th>
+                  <th>Mean Var</th>
+                  <th>Strict Total</th>
+                  <th>Strict Unc</th>
+                  <th>Strict OK</th>
+                  <th>Perm Total</th>
+                  <th>Perm Unc</th>
+                  <th>Perm OK</th>
+                </tr>
+              </thead>
+              <tbody id="nesting-tbody">
+                <tr>
+                  <td colspan="10" class="empty-cell">No order nesting comparison run yet.</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div tabindex="0" role="region" aria-labelledby="targets-table-caption" class="table-wrap">
+          <table>
+            <caption id="targets-table-caption">Defects &amp; Plotter Coordinates</caption>
+            <thead>
+              <tr>
+                <th>ID</th>
+                <th>Class</th>
+                <th>Conf</th>
+                <th>Sources</th>
+                <th>Camera (mm)</th>
+                <th>Plotter (mm)</th>
+                <th>Area (mm&sup2;)</th>
+                <th>Bed</th>
+              </tr>
+            </thead>
+            <tbody id="targets-tbody">
+              <tr>
+                <td colspan="8" class="empty-cell">No inspection run yet.</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/static/app.js?v=3"></script>
+</body>
+</html>

@@ -1,0 +1,77 @@
+# Default configuration for the experimental multi-layer leather defect pipeline.
+# Target hardware: Intel Arc XPU (14.2 GB device memory, 16.3 GB system RAM).
+
+device:
+  preferred: "xpu"
+  dtype: "float16"
+  fallback_dtype: "float32"
+  max_device_memory_gb: 14.2
+  max_system_ram_gb: 16.3
+  unload_between_stages: true
+
+tiling:
+  tile_size: 768
+  overlap: 0.25
+  include_global: true
+  nms_iou_thresh: 0.55
+  containment_thresh: 0.70
+
+layer0_hide:
+  sam2_model_id: "facebook/sam2.1-hiera-tiny"
+  sam3_model_id: "facebook/sam3"
+  grounding_dino_model_id: "IDEA-Research/grounding-dino-tiny"
+  work_size: 900
+  min_bg_fraction: 0.03
+  hole_min_area_px: 64
+  hole_edge_clear_px: 12
+  hole_max_area_frac: 0.20
+
+layer1_propose:
+  rfdetr_checkpoint: "checkpoint_best_total.pth"
+  rfdetr_min_conf: 0.20
+  grounding_dino_model_id: "IDEA-Research/grounding-dino-tiny"
+  grounding_dino_box_thresh: 0.22
+  grounding_dino_text_thresh: 0.20
+  grounding_dino_prompts:
+    - "scratch"
+    - "cut"
+    - "tear"
+    - "hole"
+    - "stain"
+    - "glue"
+    - "crease"
+    - "fold"
+    - "scuff"
+  sam3_model_id: "facebook/sam3"
+  sam3_threshold: 0.30
+  sam3_concepts:
+    - "cut or tear"
+    - "scratch or scuff"
+    - "hole or puncture"
+    - "glue or adhesive residue"
+    - "stain or discoloration"
+    - "fold or wrinkle"
+  dinov2_model_id: "facebook/dinov2-small"
+  dinov2_input_size: 518
+  dinov2_k_neighbors: 5
+  dinov2_exclude_radius: 2
+  dinov2_anomaly_thresh: 0.55
+  dinov2_min_blob_area_px: 100
+
+layer2_refine:
+  sam2_model_id: "facebook/sam2.1-hiera-tiny"
+  max_defect_hide_frac: 0.25
+  large_ok_labels:
+    - "color"
+    - "stain"
+    - "discoloration"
+  cluster_iou_thresh: 0.35
+  cluster_containment_thresh: 0.60
+  single_source_min_conf: 0.45
+  multi_source_min_conf: 0.25
+  edge_stitch_margin_px: 20
+  waypoint_epsilon_px: 3.0
+
+eval:
+  sample_images_dir: "sample_images"
+  results_dir: "experiments/eval/results"

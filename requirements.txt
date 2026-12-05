@@ -1,0 +1,32 @@
+# ==============================================================================
+# Leather Defect Plotter — Standalone Required Dependencies (Linux Intel Arc XPU)
+# Only packages directly required by experiments/ are listed here.
+# ==============================================================================
+--extra-index-url https://download.pytorch.org/whl/xpu
+
+# Deep Learning & Intel Arc XPU Acceleration
+torch>=2.6.0
+torchvision>=0.21.0
+
+# Foundation Vision Models (SAM 2.1, SAM 3, GroundingDINO, DINOv2)
+transformers>=5.0.0
+huggingface_hub>=0.25.0
+safetensors>=0.4.5
+
+# RF-DETR Segmentation Proposer
+rfdetr==1.11.2
+supervision>=0.29.0
+
+# Vision, Geometry, Config & Telemetry
+opencv-python>=4.9.0
+numpy>=1.26.0
+pillow>=10.0.0
+PyYAML>=6.0.0
+psutil>=5.9.0
+
+# Stop-Inspect-Plotter Web GUI & API
+fastapi>=0.115.0
+uvicorn>=0.30.0
+python-multipart>=0.0.9
+Jinja2>=3.1.0
+httpx2

@@ -1,0 +1,39 @@
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Python caches & packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secrets & environment files
+.env
+.env.*
+*.token
+
+# Generated evaluation, benchmark & Step 1 demo outputs
+experiments/eval/results/
+outputs/
+
+# Local machine-specific GUI calibration & empty-belt captures
+experiments/gui/calibration_profile/
+
+# Model checkpoints / weights (kept out of git)
+*.pth
+*.pt
+*.safetensors
+*.ckpt
+*.onnx
+*.bin
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
