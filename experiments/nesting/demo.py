@@ -60,6 +60,8 @@ def run_step1_demo(
     dropout_p: float = 0.06,
     pattern_w_px: int | None = None,
     pattern_h_px: int | None = None,
+    pattern_shape: str = "rectangle",
+    angle_step_deg: float | None = None,
     device: str | None = None,
     output_dir: str | Path = "experiments/eval/results/step1_demo",
 ) -> dict[str, Any]:
@@ -101,13 +103,20 @@ def run_step1_demo(
         clear_device_cache(dev)
 
     if pattern_w_px and pattern_h_px:
-        pattern = CuttingPattern(
-            name="Cutting Panel",
-            width_px=int(pattern_w_px),
-            height_px=int(pattern_h_px),
+        pattern = CuttingPattern.from_shape(
+            pattern_shape,
+            int(pattern_w_px),
+            int(pattern_h_px),
+            name=f"Cutting Panel ({pattern_shape})",
+            angle_step_deg=angle_step_deg,
         )
     else:
-        pattern = CuttingPattern.from_hide_fraction(hide, name="Cutting Panel")
+        pattern = CuttingPattern.from_hide_fraction(
+            hide,
+            name=f"Cutting Panel ({pattern_shape})",
+            shape=pattern_shape,
+            angle_step_deg=angle_step_deg,
+        )
 
     store = OrderProfileStore()
     out_dir = Path(output_dir)
@@ -235,6 +244,12 @@ def main() -> None:
     parser.add_argument("--dropout-p", type=float, default=0.06)
     parser.add_argument("--pattern-w", type=int, default=None)
     parser.add_argument("--pattern-h", type=int, default=None)
+    parser.add_argument(
+        "--pattern-shape",
+        default="rectangle",
+        choices=["rectangle", "shoe_vamp", "seat_bolster", "l_gusset", "trapezoid", "hexagon"],
+    )
+    parser.add_argument("--angle-step", type=float, default=None, help="Rotation step in degrees (e.g. 30)")
     parser.add_argument("--device", default=None)
     parser.add_argument("--output-dir", default="experiments/eval/results/step1_demo")
     args = parser.parse_args()
@@ -249,6 +264,8 @@ def main() -> None:
         dropout_p=args.dropout_p,
         pattern_w_px=args.pattern_w,
         pattern_h_px=args.pattern_h,
+        pattern_shape=args.pattern_shape,
+        angle_step_deg=args.angle_step,
         device=args.device,
         output_dir=args.output_dir,
     )

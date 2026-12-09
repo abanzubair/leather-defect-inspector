@@ -154,6 +154,17 @@ def _should_cluster(
         if area_ratio >= 0.12 or mask_contain >= 0.35:
             return True
 
+    # Attach adjacent DINOv2 anomaly blobs (e.g. slit tip peaks) to localized semantic detections.
+    if (
+        (a.proposal.source == "dinov2_anomaly") != (b.proposal.source == "dinov2_anomaly")
+        and max(a.area_px, b.area_px) <= 2500
+    ):
+        pad = 10.0
+        pa = (a.box_xyxy[0] - pad, a.box_xyxy[1] - pad, a.box_xyxy[2] + pad, a.box_xyxy[3] + pad)
+        pb = (b.box_xyxy[0] - pad, b.box_xyxy[1] - pad, b.box_xyxy[2] + pad, b.box_xyxy[3] + pad)
+        if compute_box_containment(pa, pb) >= 0.45 and compute_box_iou(pa, pb) >= 0.12:
+            return True
+
     return False
 
 
@@ -332,9 +343,12 @@ def _select_cluster_mask(
     """Pick the cleanest mask representing the clustered defect."""
     def priority_key(item: _PreparedProposal) -> tuple[int, float]:
         src = item.proposal.source
+        is_refined = bool(item.proposal.metadata.get("sam2_refined"))
         if chosen_label == "hole" and src == "topology_hole":
+            tier = 6
+        elif is_refined and src != "dinov2_anomaly":
             tier = 5
-        elif item.proposal.metadata.get("sam2_refined"):
+        elif is_refined:
             tier = 4
         elif src == "sam3":
             tier = 3
@@ -342,8 +356,8 @@ def _select_cluster_mask(
             tier = 2
         else:
             tier = 1
-        # Slightly penalize generic anomaly blobs if a semantic SAM2/SAM3 mask exists.
-        if src == "dinov2_anomaly" and not item.proposal.metadata.get("sam2_refined"):
+        # Slightly penalize unrefined generic anomaly blobs if a semantic SAM2/SAM3 mask exists.
+        if src == "dinov2_anomaly" and not is_refined:
             tier = min(tier, 2)
         return (tier, float(item.proposal.score))
 
@@ -472,6 +486,15 @@ def _arbitrate_label(
         best_label = "surface_anomaly"
     else:
         best_label = max(label_scores.items(), key=lambda kv: kv[1])[0]
+
+    if (
+        best_label == "hole"
+        and not has_topo_hole
+        and not has_sam3_hole
+        and shape_hint["elongation"] >= 3.5
+        and shape_hint["circularity"] < 0.45
+    ):
+        best_label = "cut"
 
     # Calibrated fused confidence: noisy-OR across distinct sources + agreement bonus.
     per_source_max: dict[str, float] = {}
@@ -641,11 +664,12 @@ def _is_metallic_snap_hardware(
     if is_full_frame:
         return False
 
-    # Metallic zipper/buckle pulls: neutral grey/silver with sharp specular highlights.
+    # Metallic zipper/buckle pulls: neutral grey/silver with sharp bright specular highlights.
     if (
         label != "hole"
         and stats["chroma_med"] < 14.0
         and stats["p90_L"] >= 55.0
+        and (stats["chroma_med"] < 6.5 or stats["signed_delta_L"] >= 6.0 or stats["p90_L"] >= 68.0)
         and (stats["L_std"] >= 12.0 or (stats["p90_L"] - stats["center_L"]) >= 24.0)
     ):
         return True
@@ -812,6 +836,16 @@ def _passes_false_positive_gate(
         return False, "rfdetr_low_contrast"
 
     if only_src == "grounding_dino":
+        if (
+            best_raw >= 0.18
+            and has_anomaly_map
+            and (is_full_frame or stats["median_edge_dist"] >= 18.0)
+            and stats["anom_peak"] >= 0.55
+            and stats["anom_lift"] >= 0.25
+            and stats["edge_ratio"] >= 2.0
+            and stats["z_contrast"] >= 1.60
+        ):
+            return True, "single_gdino_strong_anomaly_edge_verified"
         if best_raw < max(0.42, single_min):
             return False, "gdino_low_conf"
         if has_anomaly_map and stats["anom_peak"] >= 0.48 and stats["z_contrast"] >= 1.40:

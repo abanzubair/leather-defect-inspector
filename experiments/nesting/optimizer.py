@@ -19,12 +19,37 @@ from .uncertainty import MCDropoutResult
 
 @dataclass(frozen=True)
 class CuttingPattern:
-    """User-defined cutting pattern geometry."""
+    """User-defined cutting pattern geometry (rectangle or arbitrary polygon)."""
 
     name: str
     width_px: int
     height_px: int
     angles_deg: tuple[float, ...] = (0.0, 90.0)
+    shape: str = "rectangle"
+    polygon_xy: tuple[tuple[float, float], ...] | None = None
+
+    @classmethod
+    def from_shape(
+        cls,
+        shape: str,
+        width_px: int,
+        height_px: int,
+        *,
+        name: str | None = None,
+        angles_deg: tuple[float, ...] | None = None,
+        angle_step_deg: float | None = None,
+    ) -> CuttingPattern:
+        """Create a pattern from a built-in polygon shape preset."""
+        from .polygon_patterns import PolygonPattern
+
+        return PolygonPattern.from_shape(
+            shape,
+            width_px,
+            height_px,
+            name=name,
+            angles_deg=angles_deg,
+            angle_step_deg=angle_step_deg,
+        ).to_cutting_pattern()
 
     @classmethod
     def from_mm(
@@ -33,14 +58,27 @@ class CuttingPattern:
         width_mm: float,
         height_mm: float,
         px_per_mm: float,
-        angles_deg: tuple[float, ...] = (0.0, 90.0),
+        angles_deg: tuple[float, ...] | None = (0.0, 90.0),
+        shape: str = "rectangle",
+        angle_step_deg: float | None = None,
     ) -> CuttingPattern:
         """Create a pattern sized from physical millimetre dimensions."""
+        w_px = max(12, int(round(width_mm * px_per_mm)))
+        h_px = max(12, int(round(height_mm * px_per_mm)))
+        if shape != "rectangle" or angle_step_deg is not None:
+            return cls.from_shape(
+                shape,
+                w_px,
+                h_px,
+                name=name,
+                angles_deg=angles_deg if angle_step_deg is None else None,
+                angle_step_deg=angle_step_deg,
+            )
         return cls(
             name=name,
-            width_px=max(12, int(round(width_mm * px_per_mm))),
-            height_px=max(12, int(round(height_mm * px_per_mm))),
-            angles_deg=angles_deg,
+            width_px=w_px,
+            height_px=h_px,
+            angles_deg=angles_deg or (0.0, 90.0),
         )
 
     @classmethod
@@ -51,30 +89,57 @@ class CuttingPattern:
         name: str = "Leather Panel",
         width_frac: float = 0.20,
         height_frac: float = 0.14,
-        angles_deg: tuple[float, ...] = (0.0, 90.0),
+        angles_deg: tuple[float, ...] | None = (0.0, 90.0),
+        shape: str = "rectangle",
+        angle_step_deg: float | None = None,
     ) -> CuttingPattern:
         """Size a default pattern proportionally to the segmented hide bounding box."""
         sil = np.asarray(hide.silhouette_mask) > 0
         ys, xs = np.nonzero(sil)
         if ys.size == 0:
-            return cls(name=name, width_px=120, height_px=80, angles_deg=angles_deg)
-        bw = int(xs.max() - xs.min() + 1)
-        bh = int(ys.max() - ys.min() + 1)
+            w_px, h_px = 120, 80
+        else:
+            bw = int(xs.max() - xs.min() + 1)
+            bh = int(ys.max() - ys.min() + 1)
+            w_px = max(24, int(round(bw * width_frac)))
+            h_px = max(24, int(round(bh * height_frac)))
+
+        if shape != "rectangle" or angle_step_deg is not None:
+            return cls.from_shape(
+                shape,
+                w_px,
+                h_px,
+                name=name,
+                angles_deg=angles_deg if angle_step_deg is None else None,
+                angle_step_deg=angle_step_deg,
+            )
         return cls(
             name=name,
-            width_px=max(24, int(round(bw * width_frac))),
-            height_px=max(24, int(round(bh * height_frac))),
-            angles_deg=angles_deg,
+            width_px=w_px,
+            height_px=h_px,
+            angles_deg=angles_deg or (0.0, 90.0),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        area = int(self.width_px * self.height_px)
+        if self.polygon_xy and len(self.polygon_xy) >= 3:
+            pts = np.asarray(self.polygon_xy, dtype=np.float32)
+            x, y = pts[:, 0], pts[:, 1]
+            area = max(
+                1,
+                int(round(0.5 * abs(float(np.dot(x, np.roll(y, -1)) - np.dot(y, np.roll(x, -1)))))),
+            )
+        out: dict[str, Any] = {
             "name": self.name,
+            "shape": self.shape,
             "width_px": int(self.width_px),
             "height_px": int(self.height_px),
-            "area_px": int(self.width_px * self.height_px),
+            "area_px": area,
             "angles_deg": [float(a) for a in self.angles_deg],
         }
+        if self.polygon_xy is not None:
+            out["polygon_xy"] = [[float(px), float(py)] for px, py in self.polygon_xy]
+        return out
 
 
 @dataclass
@@ -465,11 +530,20 @@ def _search_candidates_integral(
     return candidates[:top_k]
 
 
+def _uses_polygon_optimizer(pattern: Any) -> bool:
+    """Return True when placement requires arbitrary polygon / non-orthogonal rotation."""
+    if not isinstance(pattern, CuttingPattern):
+        return True
+    if pattern.shape != "rectangle" or pattern.polygon_xy is not None:
+        return True
+    return any(abs((float(a) % 90.0)) > 1e-3 and abs((float(a) % 90.0) - 90.0) > 1e-3 for a in pattern.angles_deg)
+
+
 def optimize_pattern_placement(
     hide: HideSegmentationResult,
     mc_result: MCDropoutResult,
     profile: OrderGradeProfile,
-    pattern: CuttingPattern,
+    pattern: CuttingPattern | Any,
     *,
     severity: SeverityAssessment | None = None,
     max_panels: int = 24,
@@ -477,6 +551,19 @@ def optimize_pattern_placement(
     stride_px: int | None = None,
 ) -> NestingPlan:
     """Find the optimal single placement and greedy multi-panel yield for ``profile``."""
+    if _uses_polygon_optimizer(pattern):
+        from .polygon_patterns import optimize_polygon_placement
+
+        return optimize_polygon_placement(
+            hide,
+            mc_result,
+            profile,
+            pattern,
+            severity=severity,
+            max_panels=max_panels,
+            packing_weight=packing_weight,
+        )
+
     t0 = time.perf_counter()
     if severity is None:
         severity = classify_defect_severity(
@@ -608,39 +695,60 @@ def compare_orders_on_hide(
 
     # Also probe the highest-variance spot that still fits inside the hide silhouette
     # to make uncertain-region scoring directly inspectable even when clean space exists.
-    pw, ph = _oriented_dims(pattern, pattern.angles_deg[0])
-    h, w = sil.shape[:2]
-    if pw <= w and ph <= h and np.any(mc_result.variance_map > 1e-5):
-        int_out = cv2.integral((~sil).astype(np.uint8))
-        int_var = cv2.integral(mc_result.variance_map.astype(np.float32))
-        stride = max(6, min(pw, ph) // 8)
-        best_var = -1.0
-        best_vbox: tuple[int, int] | None = None
-        for y1 in range(max(0, hide_bbox[1]), min(h - ph, hide_bbox[3] - ph) + 1, stride):
-            for x1 in range(max(0, hide_bbox[0]), min(w - pw, hide_bbox[2] - pw) + 1, stride):
-                if _box_sum(int_out, x1, y1, x1 + pw, y1 + ph) > 0:
-                    continue
-                v_sum = _box_sum(int_var, x1, y1, x1 + pw, y1 + ph)
-                if v_sum > best_var:
-                    best_var = v_sum
-                    best_vbox = (x1, y1)
-        if best_vbox is not None and best_var > 0:
-            vx, vy = best_vbox
-            probe = evaluate_candidate(
-                candidate_id="U1",
-                x1=vx,
-                y1=vy,
-                pw=pw,
-                ph=ph,
-                angle_deg=pattern.angles_deg[0],
-                profile=permissive_profile,
-                severity=permissive_plan.severity,
-                variance_map=mc_result.variance_map,
-                hide_bbox=hide_bbox,
-                packing_weight=packing_weight,
-                region_note="Peak-uncertainty probe inside hide",
-            )
+    use_poly = _uses_polygon_optimizer(pattern)
+    if use_poly:
+        from .polygon_patterns import (
+            PolygonPattern,
+            evaluate_polygon_candidate,
+            probe_peak_uncertainty_polygon,
+            rasterize_polygon_mask,
+        )
+
+        probe = probe_peak_uncertainty_polygon(
+            hide,
+            mc_result,
+            permissive_profile,
+            permissive_plan.severity,
+            pattern,
+            hide_bbox,
+            packing_weight=packing_weight,
+        )
+        if probe is not None:
             seed_boxes.append(("Uncertain Probe", probe))
+    else:
+        pw, ph = _oriented_dims(pattern, pattern.angles_deg[0])
+        h, w = sil.shape[:2]
+        if pw <= w and ph <= h and np.any(mc_result.variance_map > 1e-5):
+            int_out = cv2.integral((~sil).astype(np.uint8))
+            int_var = cv2.integral(mc_result.variance_map.astype(np.float32))
+            stride = max(6, min(pw, ph) // 8)
+            best_var = -1.0
+            best_vbox: tuple[int, int] | None = None
+            for y1 in range(max(0, hide_bbox[1]), min(h - ph, hide_bbox[3] - ph) + 1, stride):
+                for x1 in range(max(0, hide_bbox[0]), min(w - pw, hide_bbox[2] - pw) + 1, stride):
+                    if _box_sum(int_out, x1, y1, x1 + pw, y1 + ph) > 0:
+                        continue
+                    v_sum = _box_sum(int_var, x1, y1, x1 + pw, y1 + ph)
+                    if v_sum > best_var:
+                        best_var = v_sum
+                        best_vbox = (x1, y1)
+            if best_vbox is not None and best_var > 0:
+                vx, vy = best_vbox
+                probe = evaluate_candidate(
+                    candidate_id="U1",
+                    x1=vx,
+                    y1=vy,
+                    pw=pw,
+                    ph=ph,
+                    angle_deg=pattern.angles_deg[0],
+                    profile=permissive_profile,
+                    severity=permissive_plan.severity,
+                    variance_map=mc_result.variance_map,
+                    hide_bbox=hide_bbox,
+                    packing_weight=packing_weight,
+                    region_note="Peak-uncertainty probe inside hide",
+                )
+                seed_boxes.append(("Uncertain Probe", probe))
 
     for idx, c in enumerate(strict_plan.evaluated_candidates[:3] + permissive_plan.evaluated_candidates[:3]):
         seed_boxes.append((f"Alt {idx + 1}", c))
@@ -652,43 +760,77 @@ def compare_orders_on_hide(
             abs(bx1 - u.box_xyxy[0]) < 12
             and abs(by1 - u.box_xyxy[1]) < 12
             and (bx2 - bx1) == (u.box_xyxy[2] - u.box_xyxy[0])
+            and abs(float(cand.angle_deg) - float(u.angle_deg)) < 5.0
             for _, u in unique_boxes
         )
         if not duplicate:
             unique_boxes.append((tag, cand))
 
     shared_table: list[dict[str, Any]] = []
+    poly_pat_obj = PolygonPattern.from_cutting_pattern(pattern) if use_poly else None
+    rot_cache: dict[float, Any] = {}
     for idx, (tag, cand) in enumerate(unique_boxes[:8], start=1):
         bx1, by1, bx2, by2 = cand.box_xyxy
         cw, ch = bx2 - bx1, by2 - by1
-        s_eval = evaluate_candidate(
-            candidate_id=f"C{idx}",
-            x1=bx1,
-            y1=by1,
-            pw=cw,
-            ph=ch,
-            angle_deg=cand.angle_deg,
-            profile=strict_profile,
-            severity=strict_plan.severity,
-            variance_map=mc_result.variance_map,
-            hide_bbox=hide_bbox,
-            packing_weight=packing_weight,
-            region_note=cand.region_note if tag == "Uncertain Probe" else "",
-        )
-        p_eval = evaluate_candidate(
-            candidate_id=f"C{idx}",
-            x1=bx1,
-            y1=by1,
-            pw=cw,
-            ph=ch,
-            angle_deg=cand.angle_deg,
-            profile=permissive_profile,
-            severity=permissive_plan.severity,
-            variance_map=mc_result.variance_map,
-            hide_bbox=hide_bbox,
-            packing_weight=packing_weight,
-            region_note=cand.region_note if tag == "Uncertain Probe" else "",
-        )
+        note_arg = cand.region_note if tag == "Uncertain Probe" else ""
+        if use_poly and poly_pat_obj is not None:
+            ang_key = round(float(cand.angle_deg) % 360.0, 2)
+            if ang_key not in rot_cache:
+                rot_cache[ang_key] = rasterize_polygon_mask(poly_pat_obj.vertices_px, ang_key)
+            rot = rot_cache[ang_key]
+            s_eval = evaluate_polygon_candidate(
+                candidate_id=f"C{idx}",
+                x1=bx1,
+                y1=by1,
+                rot=rot,
+                profile=strict_profile,
+                severity=strict_plan.severity,
+                variance_map=mc_result.variance_map,
+                hide_bbox=hide_bbox,
+                packing_weight=packing_weight,
+                region_note=note_arg,
+            )
+            p_eval = evaluate_polygon_candidate(
+                candidate_id=f"C{idx}",
+                x1=bx1,
+                y1=by1,
+                rot=rot,
+                profile=permissive_profile,
+                severity=permissive_plan.severity,
+                variance_map=mc_result.variance_map,
+                hide_bbox=hide_bbox,
+                packing_weight=packing_weight,
+                region_note=note_arg,
+            )
+        else:
+            s_eval = evaluate_candidate(
+                candidate_id=f"C{idx}",
+                x1=bx1,
+                y1=by1,
+                pw=cw,
+                ph=ch,
+                angle_deg=cand.angle_deg,
+                profile=strict_profile,
+                severity=strict_plan.severity,
+                variance_map=mc_result.variance_map,
+                hide_bbox=hide_bbox,
+                packing_weight=packing_weight,
+                region_note=note_arg,
+            )
+            p_eval = evaluate_candidate(
+                candidate_id=f"C{idx}",
+                x1=bx1,
+                y1=by1,
+                pw=cw,
+                ph=ch,
+                angle_deg=cand.angle_deg,
+                profile=permissive_profile,
+                severity=permissive_plan.severity,
+                variance_map=mc_result.variance_map,
+                hide_bbox=hide_bbox,
+                packing_weight=packing_weight,
+                region_note=note_arg,
+            )
         shared_table.append(
             {
                 "candidate_id": f"C{idx}",

@@ -30,8 +30,8 @@ layer1_propose:
   rfdetr_checkpoint: "checkpoint_best_total.pth"
   rfdetr_min_conf: 0.20
   grounding_dino_model_id: "IDEA-Research/grounding-dino-tiny"
-  grounding_dino_box_thresh: 0.22
-  grounding_dino_text_thresh: 0.20
+  grounding_dino_box_thresh: 0.20
+  grounding_dino_text_thresh: 0.18
   grounding_dino_prompts:
     - "scratch"
     - "cut"

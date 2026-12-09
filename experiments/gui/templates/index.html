@@ -317,6 +317,21 @@
               <select id="nesting-permissive-select"></select>
             </div>
             <div class="field">
+              <label for="nesting-shape-select">Pattern Shape</label>
+              <select id="nesting-shape-select" name="pattern_shape">
+                <option value="rectangle">Rectangle (Standard Panel)</option>
+                <option value="shoe_vamp">Shoe Vamp (Curved Upper)</option>
+                <option value="seat_bolster">Seat Bolster (Tapered Wing)</option>
+                <option value="l_gusset">L-Gusset (Interlocking Corner)</option>
+                <option value="trapezoid">Trapezoid (Tapered Strap)</option>
+                <option value="hexagon">Hexagon (Chamfered Patch)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="nesting-angle-step">Rotation Step (&deg;)</label>
+              <input type="number" id="nesting-angle-step" name="angle_step_deg" min="5" max="180" step="5" value="30">
+            </div>
+            <div class="field">
               <label for="nesting-passes">MC Passes (N)</label>
               <input type="number" id="nesting-passes" min="1" max="20" step="1" value="6">
             </div>
@@ -393,6 +408,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=3"></script>
+  <script src="/static/app.js?v=4"></script>
 </body>
 </html>

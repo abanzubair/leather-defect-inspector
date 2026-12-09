@@ -263,13 +263,84 @@ class Sam2HideSegmenter:
             .eval()
         )
 
-    def _detect_hide_box(
-        self,
-        pil_img: Image.Image,
+    @staticmethod
+    def _is_enclosing_background_box(
+        outer_box: list[float],
+        inner_boxes: list[list[float]],
+        lab_small: np.ndarray,
         height: int,
         width: int,
-    ) -> tuple[list[float] | None, float, str]:
-        """Run GroundingDINO-tiny to locate the leather hide/item bounding box."""
+    ) -> bool:
+        """Return True if ``outer_box`` wraps a uniform belt/table around smaller hide box(es)."""
+        ox1, oy1, ox2, oy2 = outer_box
+        outer_area = max(1.0, (ox2 - ox1) * (oy2 - oy1))
+        img_area = float(max(1, height * width))
+        if outer_area / img_area < 0.30 or not inner_boxes:
+            return False
+
+        sh, sw = lab_small.shape[:2]
+        sx, sy = sw / float(max(1, width)), sh / float(max(1, height))
+        outer_mask = np.zeros((sh, sw), dtype=bool)
+        ix1_o = max(0, int(round(ox1 * sx)))
+        iy1_o = max(0, int(round(oy1 * sy)))
+        ix2_o = min(sw, int(round(ox2 * sx)))
+        iy2_o = min(sh, int(round(oy2 * sy)))
+        outer_mask[iy1_o:iy2_o, ix1_o:ix2_o] = True
+
+        inner_mask = np.zeros((sh, sw), dtype=bool)
+        for bx1, by1, bx2, by2 in inner_boxes:
+            inner_mask[
+                max(0, int(round(by1 * sy))) : min(sh, int(round(by2 * sy))),
+                max(0, int(round(bx1 * sx))) : min(sw, int(round(bx2 * sx))),
+            ] = True
+
+        ring_mask = outer_mask & (~inner_mask)
+        if int(ring_mask.sum()) < 0.35 * max(1, int(outer_mask.sum())) or int(inner_mask.sum()) < 16:
+            return False
+
+        inner_med = np.median(lab_small[inner_mask], axis=0)
+        ring_px = lab_small[ring_mask]
+        ring_med = np.median(ring_px, axis=0)
+        ring_l_std = float(np.std(ring_px[:, 0]))
+        d = inner_med - ring_med
+        lab_diff = float(np.sqrt(0.5 * d[0] ** 2 + d[1] ** 2 + d[2] ** 2))
+
+        # Check the immediate border around inner_boxes inside outer_box so a sub-crop
+        # inside a single large hide (e.g. test4, onBed) is not mistaken for a belt.
+        imm_outer = cv2.dilate(inner_mask.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
+        imm_ring = imm_outer & (~inner_mask) & outer_mask
+        if int(imm_ring.sum()) >= 16:
+            imm_med = np.median(lab_small[imm_ring], axis=0)
+            di = inner_med - imm_med
+            imm_diff = float(np.sqrt(0.5 * di[0] ** 2 + di[1] ** 2 + di[2] ** 2))
+            if imm_diff < 3.2:
+                return False
+
+        border_touches = sum(
+            [
+                ox1 <= 0.08 * width,
+                ox2 >= 0.92 * width,
+                oy1 <= 0.08 * height,
+                oy2 >= 0.92 * height,
+            ]
+        )
+        spans_opposite_axes = (
+            (ox1 <= 0.08 * width and ox2 >= 0.92 * width)
+            or (oy1 <= 0.08 * height and oy2 >= 0.92 * height)
+        )
+        return (
+            ring_l_std <= 12.0
+            and ((spans_opposite_axes and lab_diff >= 3.5) or (border_touches >= 3 and lab_diff >= 5.0))
+        )
+
+    def _detect_hide_boxes(
+        self,
+        pil_img: Image.Image,
+        image_rgb: np.ndarray,
+        height: int,
+        width: int,
+    ) -> tuple[list[list[float]], float, str]:
+        """Run GroundingDINO-tiny to locate leather hide/item bounding box(es)."""
         self._ensure_gdino_loaded()
         assert self._gdino_processor is not None and self._gdino_model is not None
 
@@ -304,11 +375,88 @@ class Sam2HideSegmenter:
             candidates.append((float(score), [x1, y1, x2, y2], f"{label}:{score:.2f}"))
 
         if not candidates:
-            return None, 0.0, "fallback_point"
+            return [], 0.0, "fallback_point"
 
         candidates.sort(key=lambda item: item[0], reverse=True)
-        best_score, best_box, best_desc = candidates[0]
-        return best_box, best_score, best_desc
+        small = cv2.resize(image_rgb, (128, 128), interpolation=cv2.INTER_AREA)
+        lab_small = cv2.cvtColor(small.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+
+        def _box_contain(outer: list[float], inner: list[float]) -> float:
+            ix1 = max(outer[0], inner[0])
+            iy1 = max(outer[1], inner[1])
+            ix2 = min(outer[2], inner[2])
+            iy2 = min(outer[3], inner[3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            in_area = max(1.0, (inner[2] - inner[0]) * (inner[3] - inner[1]))
+            return inter / in_area
+
+        def _box_iou(a: list[float], b: list[float]) -> float:
+            ix1 = max(a[0], b[0])
+            iy1 = max(a[1], b[1])
+            ix2 = min(a[2], b[2])
+            iy2 = min(a[3], b[3])
+            inter = max(0.0, ix2 - ix1) * max(0.0, iy2 - iy1)
+            if inter <= 0.0:
+                return 0.0
+            aa = max(1.0, (a[2] - a[0]) * (a[3] - a[1]))
+            ab = max(1.0, (b[2] - b[0]) * (b[3] - b[1]))
+            return inter / max(1.0, aa + ab - inter)
+
+        # Reject large conveyor-belt / table enclosures that strictly contain smaller leather items.
+        filtered = list(candidates)
+        for cand_score, cand_box, cand_desc in candidates:
+            outer_area = (cand_box[2] - cand_box[0]) * (cand_box[3] - cand_box[1])
+            if outer_area / max(1.0, img_area) < 0.30:
+                continue
+            contained_inner = [
+                ib
+                for sc, ib, _ in candidates
+                if ib is not cand_box
+                and sc >= max(0.20, cand_score - 0.22)
+                and _box_contain(cand_box, ib) >= 0.80
+                and ((ib[2] - ib[0]) * (ib[3] - ib[1])) <= 0.42 * outer_area
+            ]
+            if contained_inner and self._is_enclosing_background_box(
+                cand_box, contained_inner, lab_small, height, width
+            ):
+                filtered = [c for c in filtered if c[1] is not cand_box]
+
+        if not filtered:
+            filtered = candidates
+
+        best_score, best_box, best_desc = filtered[0]
+        selected_boxes = [best_box]
+        best_area = max(1.0, (best_box[2] - best_box[0]) * (best_box[3] - best_box[1]))
+
+        # Collect additional disjoint leather pieces of comparable appearance on the same surface.
+        sx, sy = 128.0 / float(max(1, width)), 128.0 / float(max(1, height))
+        best_patch = lab_small[
+            max(0, int(round(best_box[1] * sy))) : min(128, int(round(best_box[3] * sy))),
+            max(0, int(round(best_box[0] * sx))) : min(128, int(round(best_box[2] * sx))),
+        ]
+        best_med = np.median(best_patch.reshape(-1, 3), axis=0) if best_patch.size else None
+
+        for cand_score, cand_box, _ in filtered[1:]:
+            if cand_score < max(0.22, best_score - 0.20):
+                continue
+            cand_area = (cand_box[2] - cand_box[0]) * (cand_box[3] - cand_box[1])
+            if cand_area < 0.25 * best_area:
+                continue
+            if any(_box_iou(cand_box, sb) >= 0.15 or _box_contain(sb, cand_box) >= 0.40 for sb in selected_boxes):
+                continue
+            if best_med is not None:
+                c_patch = lab_small[
+                    max(0, int(round(cand_box[1] * sy))) : min(128, int(round(cand_box[3] * sy))),
+                    max(0, int(round(cand_box[0] * sx))) : min(128, int(round(cand_box[2] * sx))),
+                ]
+                if c_patch.size:
+                    c_med = np.median(c_patch.reshape(-1, 3), axis=0)
+                    d = c_med - best_med
+                    if float(np.sqrt(0.5 * d[0] ** 2 + d[1] ** 2 + d[2] ** 2)) > 20.0:
+                        continue
+            selected_boxes.append(cand_box)
+
+        return selected_boxes, best_score, best_desc
 
     def _run_sam2_prompt(
         self,
@@ -382,7 +530,7 @@ class Sam2HideSegmenter:
         fg_point: tuple[float, float],
         neg_corners: list[list[float]],
     ) -> tuple[bool, list[list[float]]]:
-        """Verify SAM2 mask captures foreground around ``fg_point`` without tarp/desk leak."""
+        """Verify SAM2 mask captures foreground around ``fg_point`` without tarp/belt leak."""
         h, w = mask.shape[:2]
         fx_i = min(w - 1, max(0, int(round(fg_point[0]))))
         fy_i = min(h - 1, max(0, int(round(fg_point[1]))))
@@ -402,10 +550,17 @@ class Sam2HideSegmenter:
             if neg_hits >= max(2, len(neg_corners)):
                 return False, []
 
-        # Guard against translucent tarp/sheet leakage (e.g. concrete.webp):
-        # if mask covers >55% and its outer rim strongly differs from fg_point Lab, add outer rim neg pts.
+        # Guard against translucent tarp/sheet or conveyor belt leakage:
+        # check rim vs fg_point Lab when mask > 55%, OR > 35% and spanning opposite borders.
         area_frac = float(mask.mean())
-        if area_frac > 0.55:
+        ys, xs = np.nonzero(mask)
+        spans_opposite_edges = False
+        if ys.size > 0:
+            spans_opposite_edges = (
+                (int(ys.min()) <= int(0.05 * h) and int(ys.max()) >= int(0.95 * h))
+                or (int(xs.min()) <= int(0.05 * w) and int(xs.max()) >= int(0.95 * w))
+            )
+        if area_frac > 0.55 or (area_frac > 0.35 and spans_opposite_edges):
             m_small = cv2.resize(mask.astype(np.uint8), (128, 128), interpolation=cv2.INTER_NEAREST) > 0
             eroded = cv2.erode(m_small.astype(np.uint8), np.ones((15, 15), np.uint8)) > 0
             rim = m_small & (~eroded)
@@ -413,9 +568,16 @@ class Sam2HideSegmenter:
                 fg_med = _sample_patch_lab(lab_small, fg_point[0] * 128.0 / max(1, w), fg_point[1] * 128.0 / max(1, h), radius=5)
                 rim_px = lab_small[rim]
                 rim_med = np.median(rim_px, axis=0)
+                rim_l_std = float(np.std(rim_px[:, 0]))
                 d = rim_med - fg_med
                 rim_fg_dist = float(np.sqrt(0.5 * d[0] ** 2 + d[1] ** 2 + d[2] ** 2))
-                if rim_fg_dist > 22.0:
+                if spans_opposite_edges and rim_l_std <= 10.0:
+                    rim_thresh = 4.5
+                elif spans_opposite_edges:
+                    rim_thresh = 14.0
+                else:
+                    rim_thresh = 22.0
+                if rim_fg_dist > rim_thresh:
                     # Sample up to 4 outer-rim points furthest from fg_med as extra negative points.
                     dists = np.sqrt(
                         0.5 * (lab_small[..., 0] - fg_med[0]) ** 2
@@ -436,6 +598,53 @@ class Sam2HideSegmenter:
 
         return True, []
 
+    @staticmethod
+    def _keep_leather_components(mask: np.ndarray, image_rgb: np.ndarray) -> np.ndarray:
+        """Keep the primary hide and any co-located similar-appearance leather pieces."""
+        binary = (np.asarray(mask) > 0).astype(np.uint8)
+        num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+        if num_labels <= 2:
+            return binary if num_labels == 2 else np.zeros_like(binary)
+
+        h, w = binary.shape[:2]
+        total_px = float(max(1, h * w))
+        areas = stats[1:, cv2.CC_STAT_AREA]
+        best_idx = 1 + int(np.argmax(areas))
+        best_area = float(stats[best_idx, cv2.CC_STAT_AREA])
+        if best_area == 0:
+            return np.zeros_like(binary)
+
+        small_rgb = cv2.resize(image_rgb, (128, 128), interpolation=cv2.INTER_AREA)
+        lab_small = cv2.cvtColor(small_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+        lbl_small = cv2.resize(labels.astype(np.int32), (128, 128), interpolation=cv2.INTER_NEAREST)
+
+        best_px = lab_small[lbl_small == best_idx]
+        if best_px.size == 0:
+            return (labels == best_idx).astype(np.uint8)
+        best_med = np.median(best_px, axis=0)
+
+        keep = (labels == best_idx)
+        min_comp_area = max(0.015 * total_px, 0.18 * best_area)
+        for lbl_id in range(1, num_labels):
+            if lbl_id == best_idx:
+                continue
+            area = float(stats[lbl_id, cv2.CC_STAT_AREA])
+            if area < min_comp_area:
+                continue
+            comp_mask_s = lbl_small == lbl_id
+            if not np.any(comp_mask_s):
+                continue
+            rgb_px = small_rgb[comp_mask_s].astype(np.int16)
+            # Exclude bright green tags / rulers.
+            if float(np.median(rgb_px[:, 1] - rgb_px[:, 0])) > 20.0:
+                continue
+            comp_med = np.median(lab_small[comp_mask_s], axis=0)
+            d = comp_med - best_med
+            if float(np.sqrt(0.5 * d[0] ** 2 + d[1] ** 2 + d[2] ** 2)) <= 20.0:
+                keep |= (labels == lbl_id)
+
+        return keep.astype(np.uint8)
+
     def _segment_with_sam2(
         self,
         pil_img: Image.Image,
@@ -444,6 +653,10 @@ class Sam2HideSegmenter:
     ) -> tuple[np.ndarray, float]:
         """Prompt SAM 2.1 with box + foreground/corner points and validate against bg grab."""
         fg_point, neg_corners, lab_small = _build_fg_bg_points(image_rgb)
+        if box_xyxy is not None:
+            bx1, by1, bx2, by2 = box_xyxy
+            if not (bx1 <= fg_point[0] <= bx2 and by1 <= fg_point[1] <= by2):
+                fg_point = (0.5 * (bx1 + bx2), 0.5 * (by1 + by2))
         best_mask, best_score = self._run_sam2_prompt(
             pil_img, image_rgb, box_xyxy, fg_point, neg_corners
         )
@@ -480,14 +693,26 @@ class Sam2HideSegmenter:
             )
 
         pil_img = Image.fromarray(rgb)
-        box_xyxy, gdino_score, gdino_desc = self._detect_hide_box(pil_img, h, w)
-        raw_mask, sam2_iou = self._segment_with_sam2(pil_img, rgb, box_xyxy)
+        boxes_xyxy, gdino_score, gdino_desc = self._detect_hide_boxes(pil_img, rgb, h, w)
+        primary_box = boxes_xyxy[0] if boxes_xyxy else None
 
-        hide_mask = largest_connected_component(raw_mask)
-        if hide_mask.sum() < 0.01 * total_px and box_xyxy is not None:
+        if boxes_xyxy:
+            union_mask = np.zeros((h, w), dtype=np.uint8)
+            scores: list[float] = []
+            for box in boxes_xyxy:
+                m, s = self._segment_with_sam2(pil_img, rgb, box)
+                union_mask |= (m > 0).astype(np.uint8)
+                scores.append(float(s))
+            raw_mask = union_mask
+            sam2_iou = float(np.mean(scores)) if scores else 0.0
+        else:
+            raw_mask, sam2_iou = self._segment_with_sam2(pil_img, rgb, None)
+
+        hide_mask = self._keep_leather_components(raw_mask, rgb)
+        if hide_mask.sum() < 0.01 * total_px and primary_box is not None:
             # Retry with salient foreground/negative corner points if box prompt failed.
             raw_mask, sam2_iou = self._segment_with_sam2(pil_img, rgb, None)
-            hide_mask = largest_connected_component(raw_mask)
+            hide_mask = self._keep_leather_components(raw_mask, rgb)
 
         silhouette_mask = (fill_outer_contour(hide_mask) > 0).astype(np.uint8)
         hole_candidates_mask = ((silhouette_mask > 0) & (hide_mask == 0)).astype(np.uint8)
@@ -514,7 +739,7 @@ class Sam2HideSegmenter:
             )
 
         latency_ms = (time.perf_counter() - t0) * 1000.0
-        conf = float(np.clip(0.5 * sam2_iou + 0.5 * (gdino_score if box_xyxy else sam2_iou), 0.0, 1.0))
+        conf = float(np.clip(0.5 * sam2_iou + 0.5 * (gdino_score if primary_box else sam2_iou), 0.0, 1.0))
         return HideSegmentationResult(
             hide_mask=hide_mask,
             silhouette_mask=silhouette_mask,
@@ -524,7 +749,8 @@ class Sam2HideSegmenter:
             confidence=conf,
             latency_ms=latency_ms,
             metadata={
-                "gdino_box": box_xyxy,
+                "gdino_box": primary_box,
+                "gdino_boxes": boxes_xyxy,
                 "gdino_desc": gdino_desc,
                 "sam2_iou": float(sam2_iou),
                 "hide_area_frac": float(hide_mask.sum()) / float(total_px),

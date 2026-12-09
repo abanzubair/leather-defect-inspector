@@ -358,6 +358,117 @@ class TestHybridPipelineE2E(unittest.TestCase):
             self.assertIn("layer2_fusion_gate", parsed["stage_timings_ms"])
             self.assertIsNotNone(parsed["anomaly_map"])
 
+    def test_sam2_hide_enclosing_belt_and_multi_piece_components(self) -> None:
+        from experiments.stages.layer0_hide._classical_mask import create_leather_mask
+        from experiments.stages.layer0_hide.sam2_hide import Sam2HideSegmenter
+        from experiments.stages.layer0_hide.sam3_hide import Sam3HideSegmenter
+
+        h, w = 240, 320
+        rgb = np.full((h, w, 3), (35, 35, 38), dtype=np.uint8)
+        # Central brown conveyor belt spanning top-to-bottom.
+        rgb[:, 70:250] = (128, 114, 98)
+        # Two separate tan leather pieces side-by-side on the belt.
+        rgb[50:180, 105:152] = (178, 128, 108)
+        rgb[50:180, 166:212] = (176, 126, 106)
+        # Green tag that must be excluded.
+        rgb[20:45, 220:245] = (30, 190, 40)
+
+        lab_small = cv2.cvtColor(
+            cv2.resize(rgb, (128, 128)).astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB
+        )
+        outer_belt_box = [70.0, 2.0, 250.0, 238.0]
+        inner_pair_box = [105.0, 50.0, 212.0, 180.0]
+        self.assertTrue(
+            Sam2HideSegmenter._is_enclosing_background_box(
+                outer_belt_box, [inner_pair_box], lab_small, h, w
+            )
+        )
+
+        outer_belt_mask = np.zeros((h, w), dtype=np.uint8)
+        outer_belt_mask[:, 70:250] = 1
+        inner_pair_mask = np.zeros((h, w), dtype=np.uint8)
+        inner_pair_mask[50:180, 105:152] = 1
+        inner_pair_mask[50:180, 166:212] = 1
+        self.assertTrue(
+            Sam3HideSegmenter._is_enclosing_background_mask(
+                outer_belt_mask, [inner_pair_mask], lab_small
+            )
+        )
+
+        raw_mask = np.zeros((h, w), dtype=np.uint8)
+        raw_mask[50:180, 105:152] = 1
+        raw_mask[50:180, 166:212] = 1
+        raw_mask[20:45, 220:245] = 1
+        kept = Sam2HideSegmenter._keep_leather_components(raw_mask, rgb)
+        self.assertGreater(int(kept[100, 125]), 0)
+        self.assertGreater(int(kept[100, 190]), 0)
+        self.assertEqual(int(kept[30, 232]), 0)
+
+        cal_mask = create_leather_mask(
+            rgb,
+            bg_color=(128, 114, 98),
+            bg_tol=12.0,
+            belt_roi_points=[[75, 5], [245, 5], [245, 235], [75, 235]],
+            allow_multi_component=True,
+        )
+        self.assertGreater(int(cal_mask[100, 125]), 0)
+        self.assertGreater(int(cal_mask[100, 190]), 0)
+
+    def test_fusion_gate_slit_clustering_cut_remap_and_gdino_anomaly_verify(self) -> None:
+        h, w = 256, 256
+        rgb = np.full((h, w, 3), (40, 40, 45), dtype=np.uint8)
+        rgb[28:228, 48:208] = (170, 124, 104)
+        sil = np.zeros((h, w), dtype=np.uint8)
+        sil[28:228, 48:208] = 1
+        hide = HideSegmentationResult(
+            hide_mask=sil,
+            silhouette_mask=sil,
+            hole_candidates_mask=np.zeros((h, w), dtype=np.uint8),
+            is_full_frame=False,
+            method="sam2_hide",
+        )
+
+        # Draw an elongated dark horizontal slit at x=96..156, y=148..156.
+        slit_mask = np.zeros((h, w), dtype=np.uint8)
+        slit_mask[148:157, 96:156] = 1
+        rgb[slit_mask > 0] = (75, 52, 42)
+
+        # Adjacent DINOv2 endpoint blob overlapping slightly at left tip.
+        dino_tip = np.zeros((h, w), dtype=np.uint8)
+        dino_tip[144:162, 86:104] = 1
+
+        amap = np.zeros((h, w), dtype=np.float32)
+        amap[144:162, 86:156] = 0.65
+
+        p_gd = DefectProposal(
+            box_xyxy=(96.0, 148.0, 156.0, 157.0),
+            score=0.21,
+            label="hole",
+            source="grounding_dino",
+            mask=slit_mask,
+            metadata={"sam2_refined": True},
+        )
+        p_dino = DefectProposal(
+            box_xyxy=(86.0, 144.0, 104.0, 162.0),
+            score=0.64,
+            label="surface_anomaly",
+            source="dinov2_anomaly",
+            mask=dino_tip,
+            metadata={"sam2_refined": True},
+        )
+
+        defects = fuse_and_filter(rgb, [p_gd, p_dino], hide, anomaly_map=amap)
+        self.assertEqual(len(defects), 1)
+        self.assertEqual(defects[0].label, "cut")
+        self.assertEqual(sorted(defects[0].sources), ["dinov2_anomaly", "grounding_dino"])
+        # Should pick the crisp full slit mask rather than the smaller endpoint blob.
+        self.assertGreater(defects[0].box_xyxy[2] - defects[0].box_xyxy[0], 45.0)
+
+        # Also verify single-source GroundingDINO slit confirmed by anomaly map + edges.
+        single_defects = fuse_and_filter(rgb, [p_gd], hide, anomaly_map=amap)
+        self.assertEqual(len(single_defects), 1)
+        self.assertEqual(single_defects[0].label, "cut")
+
 
 if __name__ == "__main__":
     unittest.main()

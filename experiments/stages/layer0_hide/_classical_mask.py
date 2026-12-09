@@ -54,11 +54,32 @@ def _resize_and_smooth(image_rgb: np.ndarray, work_size: int) -> np.ndarray:
     return cv2.GaussianBlur(resized, (5, 5), 0)
 
 
+def _keep_significant_components(
+    mask: np.ndarray,
+    min_rel_to_largest: float = 0.12,
+    min_area_frac: float = 0.005,
+) -> np.ndarray:
+    """Keep the largest component plus any additional significant pieces."""
+    binary = (np.asarray(mask) > 0).astype(np.uint8)
+    num_labels, labels, stats, _ = cv2.connectedComponentsWithStats(binary, connectivity=8)
+    if num_labels <= 2:
+        return binary if num_labels == 2 else np.zeros_like(binary)
+    areas = stats[1:, cv2.CC_STAT_AREA]
+    max_area = float(areas.max())
+    min_area = max(max_area * min_rel_to_largest, binary.size * min_area_frac)
+    keep = np.zeros_like(binary, dtype=bool)
+    for lbl in range(1, num_labels):
+        if stats[lbl, cv2.CC_STAT_AREA] >= min_area:
+            keep |= (labels == lbl)
+    return keep.astype(np.uint8)
+
+
 def _segment_known_background(
     smoothed_rgb: np.ndarray,
     bg_color: tuple[int, int, int],
     bg_tol: float,
     roi_mask_small: np.ndarray | None = None,
+    allow_multi_component: bool = False,
 ) -> np.ndarray:
     lab_image = cv2.cvtColor(smoothed_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
     bg_pixel = np.array([[bg_color]], dtype=np.float32) / 255.0
@@ -71,7 +92,7 @@ def _segment_known_background(
     if roi_mask_small is not None:
         fg &= roi_mask_small
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    fg = largest_connected_component(fg)
+    fg = _keep_significant_components(fg) if allow_multi_component else largest_connected_component(fg)
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
     if roi_mask_small is not None:
         fg &= roi_mask_small
@@ -83,6 +104,7 @@ def _segment_empty_belt_diff(
     empty_belt_rgb: np.ndarray,
     empty_belt_tol: float,
     roi_mask_small: np.ndarray | None = None,
+    allow_multi_component: bool = False,
 ) -> np.ndarray:
     work_h, work_w = smoothed_rgb.shape[:2]
     belt_resized = cv2.resize(empty_belt_rgb, (work_w, work_h), interpolation=cv2.INTER_AREA)
@@ -98,7 +120,7 @@ def _segment_empty_belt_diff(
     if roi_mask_small is not None:
         fg &= roi_mask_small
     fg = cv2.morphologyEx(fg, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5)))
-    fg = largest_connected_component(fg)
+    fg = _keep_significant_components(fg) if allow_multi_component else largest_connected_component(fg)
     fg = cv2.morphologyEx(fg, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
     if roi_mask_small is not None:
         fg &= roi_mask_small
@@ -203,8 +225,13 @@ def _finalize_and_upscale(
     target_height: int,
     target_width: int,
     fill_holes: bool,
+    allow_multi_component: bool = False,
 ) -> np.ndarray:
-    cleaned = largest_connected_component(fg_small)
+    cleaned = (
+        _keep_significant_components(fg_small)
+        if allow_multi_component
+        else largest_connected_component(fg_small)
+    )
     if fill_holes:
         cleaned = fill_outer_contour(cleaned)
     soft = cv2.GaussianBlur(cleaned.astype(np.float32), (0, 0), 1.0)
@@ -225,6 +252,7 @@ def create_leather_mask(
     empty_belt_rgb: np.ndarray | None = None,
     empty_belt_tol: float = 18.0,
     min_hide_area_frac: float = 0.02,
+    allow_multi_component: bool = False,
 ) -> np.ndarray:
     """Extract the leather hide mask from an RGB image."""
     height, width = image_rgb.shape[:2]
@@ -242,11 +270,19 @@ def create_leather_mask(
 
     if empty_belt_rgb is not None:
         fg_small = _segment_empty_belt_diff(
-            smoothed_rgb, empty_belt_rgb, empty_belt_tol, roi_mask_small=roi_mask_small
+            smoothed_rgb,
+            empty_belt_rgb,
+            empty_belt_tol,
+            roi_mask_small=roi_mask_small,
+            allow_multi_component=allow_multi_component,
         )
     elif bg_color is not None:
         fg_small = _segment_known_background(
-            smoothed_rgb, bg_color, bg_tol, roi_mask_small=roi_mask_small
+            smoothed_rgb,
+            bg_color,
+            bg_tol,
+            roi_mask_small=roi_mask_small,
+            allow_multi_component=allow_multi_component,
         )
     else:
         initial_fg = _estimate_warm_leather_foreground(
@@ -267,7 +303,13 @@ def create_leather_mask(
     elif int(fg_small.sum()) == 0:
         return np.ones((height, width), dtype=np.uint8)
 
-    mask = _finalize_and_upscale(fg_small, height, width, fill_holes)
+    mask = _finalize_and_upscale(
+        fg_small,
+        height,
+        width,
+        fill_holes,
+        allow_multi_component=allow_multi_component,
+    )
     if roi_mask_full is not None:
         mask &= roi_mask_full
     return mask

@@ -109,6 +109,8 @@
     nestingStrictSelect: document.getElementById("nesting-strict-select"),
     nestingPermissiveWrap: document.getElementById("nesting-permissive-wrap"),
     nestingPermissiveSelect: document.getElementById("nesting-permissive-select"),
+    nestingShapeSelect: document.getElementById("nesting-shape-select"),
+    nestingAngleStep: document.getElementById("nesting-angle-step"),
     nestingPasses: document.getElementById("nesting-passes"),
     nestingDropoutP: document.getElementById("nesting-dropout-p"),
     runNestingBtn: document.getElementById("run-nesting-btn"),
@@ -150,7 +152,8 @@
       return;
     }
     const stageCount = Array.isArray(ms.stages) ? ms.stages.length : 0;
-    els.modelsBadge.textContent = `Models: ${ms.preset} (${stageCount} loaded | ${Math.round(ms.rss_mb || 0)} MB)`;
+    const label = ms.preset || "nesting";
+    els.modelsBadge.textContent = `Models: ${label} (${stageCount} loaded | ${Math.round(ms.rss_mb || 0)} MB)`;
     els.unloadModelsBtn.disabled = false;
   }
 
@@ -690,7 +693,7 @@
         const cells = [
           [String(c.candidate_id || ""), ""],
           [String(c.region_note || ""), ""],
-          [`[${(c.box_xyxy || []).join(", ")}]`, ""],
+          [`[${(c.box_xyxy || []).join(", ")}] @ ${Number(c.angle_deg || 0).toFixed(0)}°`, ""],
           [Number(c.mean_variance || 0).toFixed(5), ""],
           [tot, ""],
           [Number(c.uncertainty_cost || 0).toFixed(2), ""],
@@ -756,7 +759,7 @@
       const cells = [
         [String(row.candidate_id || ""), ""],
         [String(row.label || ""), ""],
-        [`[${(row.box_xyxy || []).join(", ")}]`, ""],
+        [`[${(row.box_xyxy || []).join(", ")}] @ ${Number(row.angle_deg || 0).toFixed(0)}°`, ""],
         [Number(row.mean_variance || 0).toFixed(5), ""],
         [sTot, ""],
         [Number(s.uncertainty_cost || 0).toFixed(2), ""],
@@ -794,6 +797,10 @@
     fd.append("strict_order_id", els.nestingStrictSelect.value || "ORD-AUTO-001");
     fd.append("permissive_order_id", els.nestingPermissiveSelect.value || "ORD-FOOT-004");
     fd.append("hide_method", els.hideMethodSelect.value || "auto");
+    fd.append("pattern_shape", els.nestingShapeSelect ? els.nestingShapeSelect.value : "rectangle");
+    if (els.nestingAngleStep && els.nestingAngleStep.value) {
+      fd.append("angle_step_deg", els.nestingAngleStep.value);
+    }
     fd.append("n_passes", els.nestingPasses.value || "6");
     fd.append("dropout_p", els.nestingDropoutP.value || "0.06");
 
@@ -840,6 +847,7 @@
       }
       const data = await res.json();
       renderNestingComparisonUI(data);
+      if (data.model_status) syncModelStatusUI(data.model_status);
       switchView("nesting");
       setStatus(mode === "single" ? "Single-order nesting complete" : "Order nesting comparison complete", "ok");
     } catch (err) {
@@ -915,6 +923,16 @@
         }
         if (profiles.some((p) => p.order_id === "ORD-FOOT-004")) {
           els.nestingPermissiveSelect.value = "ORD-FOOT-004";
+        }
+        const shapes = profData.pattern_shapes || [];
+        if (els.nestingShapeSelect && shapes.length) {
+          els.nestingShapeSelect.innerHTML = "";
+          for (const s of shapes) {
+            const opt = document.createElement("option");
+            opt.value = s.key;
+            opt.textContent = s.label;
+            els.nestingShapeSelect.appendChild(opt);
+          }
         }
       }
     } catch (_) {

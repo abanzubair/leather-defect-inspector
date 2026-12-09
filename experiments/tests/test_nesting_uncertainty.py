@@ -15,10 +15,14 @@ import torch.nn as nn
 from experiments.core.schema import HideSegmentationResult, RefinedDefect
 from experiments.gui.app import create_app
 from experiments.nesting import (
+    POLYGON_SHAPE_PRESETS,
     CuttingPattern,
     OrderProfileStore,
+    PolygonPattern,
     classify_defect_severity,
     compare_orders_on_hide,
+    optimize_pattern_placement,
+    rasterize_polygon_mask,
     render_nesting_comparison,
     render_single_order_nesting,
     run_mc_dropout_segmentation,
@@ -276,6 +280,151 @@ class TestNestingGuiEndpoints(unittest.TestCase):
                 data={"mode": "invalid_mode"},
             )
             self.assertEqual(r_bad_mode.status_code, 400)
+
+            r_bad_shape = client.post(
+                "/api/nesting/compare",
+                files={"image": ("hide.png", encoded.tobytes(), "image/png")},
+                data={"pattern_shape": "nonexistent_shape"},
+            )
+            self.assertEqual(r_bad_shape.status_code, 400)
+
+            r_bad_angle = client.post(
+                "/api/nesting/compare",
+                files={"image": ("hide.png", encoded.tobytes(), "image/png")},
+                data={"pattern_shape": "shoe_vamp", "angle_step_deg": "2.0"},
+            )
+            self.assertEqual(r_bad_angle.status_code, 400)
+
+            r_poly_ok = client.post(
+                "/api/nesting/compare",
+                files={"image": ("hide.png", encoded.tobytes(), "image/png")},
+                data={"pattern_shape": "shoe_vamp", "angle_step_deg": "30"},
+            )
+            self.assertEqual(r_poly_ok.status_code, 200)
+            self.assertIn("pattern_shapes", r_prof.json())
+
+
+class TestPolygonPatternNesting(unittest.TestCase):
+    def test_polygon_presets_and_multi_angle_interlocking(self) -> None:
+        self.assertIn("shoe_vamp", POLYGON_SHAPE_PRESETS)
+        self.assertIn("l_gusset", POLYGON_SHAPE_PRESETS)
+
+        # Build an irregular diagonal hide where axis-aligned 0/90 rectangles struggle,
+        # while a 45-degree rotated tapered polygon fits cleanly.
+        h, w = 260, 260
+        sil = np.zeros((h, w), dtype=np.uint8)
+        pts = np.array([[15, 190], [190, 15], [245, 70], [70, 245]], dtype=np.int32)
+        import cv2
+        cv2.fillPoly(sil, [pts], 1)
+
+        hide = HideSegmentationResult(
+            hide_mask=sil.copy(),
+            silhouette_mask=sil,
+            hole_candidates_mask=np.zeros((h, w), dtype=np.uint8),
+            is_full_frame=False,
+            method="test_diag",
+        )
+        rgb = np.full((h, w, 3), 128, dtype=np.uint8)
+        mc_res = run_mc_dropout_segmentation(
+            rgb,
+            hide,
+            predict_fn=lambda _img, _th: SimpleNamespace(
+                xyxy=np.zeros((0, 4)),
+                confidence=np.zeros((0,)),
+                class_id=np.zeros((0,), dtype=np.int64),
+                mask=None,
+            ),
+            class_names={0: "hole"},
+            n_passes=2,
+        )
+
+        profile = OrderProfileStore().get("ORD-FASH-003")
+
+        # Rectangular 0/90 panel (170x55) cannot fit inside diagonal strip,
+        # whereas 45-degree multi-angle polygon pattern fits cleanly.
+        rect_pat = CuttingPattern(name="Rect", width_px=170, height_px=55, angles_deg=(0.0, 90.0))
+        rect_plan = optimize_pattern_placement(hide, mc_res, profile, rect_pat)
+        self.assertIsNone(rect_plan.best_placement)
+
+        poly_pat = CuttingPattern.from_shape(
+            "shoe_vamp",
+            170,
+            55,
+            angle_step_deg=45.0,
+        )
+        poly_plan = optimize_pattern_placement(hide, mc_res, profile, poly_pat)
+        self.assertIsNotNone(poly_plan.best_placement)
+        assert poly_plan.best_placement is not None
+        self.assertGreater(len(poly_plan.best_placement.polygon_xy), 4)
+        self.assertTrue(poly_plan.best_placement.feasible)
+        self.assertGreater(len(poly_plan.packed_placements), 0)
+
+        # Verify placed polygons do not overlap each other or exit the hide silhouette.
+        canvas_check = np.zeros((h, w), dtype=np.uint8)
+        for placed in poly_plan.packed_placements:
+            pmask = np.zeros((h, w), dtype=np.uint8)
+            p_i32 = np.round(np.asarray(placed.polygon_xy, dtype=np.float32)).astype(np.int32)
+            cv2.fillPoly(pmask, [p_i32], 1)
+            self.assertEqual(int(np.count_nonzero((pmask > 0) & (sil == 0))), 0)
+            self.assertEqual(int(np.count_nonzero((pmask > 0) & (canvas_check > 0))), 0)
+            canvas_check |= pmask
+
+    def test_l_gusset_interlocking_and_comparison_rendering(self) -> None:
+        hide = _make_hide(260, 320)
+        rgb = np.full((260, 320, 3), 110, dtype=np.uint8)
+        # Add an uncertain spot in top-left.
+        idx = {"n": 0}
+
+        def _uncertain_predict(_img: np.ndarray, _th: float):
+            idx["n"] += 1
+            if idx["n"] % 2 == 0:
+                mk = np.zeros((260, 320), dtype=np.float32)
+                mk[25:85, 25:95] = 1.0
+                return SimpleNamespace(
+                    xyxy=np.array([[25.0, 25.0, 95.0, 85.0]]),
+                    confidence=np.array([0.42], dtype=np.float32),
+                    class_id=np.array([2], dtype=np.int64),
+                    mask=np.array([mk]),
+                )
+            return SimpleNamespace(
+                xyxy=np.zeros((0, 4)),
+                confidence=np.zeros((0,)),
+                class_id=np.zeros((0,), dtype=np.int64),
+                mask=None,
+            )
+
+        mc_res = run_mc_dropout_segmentation(
+            rgb,
+            hide,
+            predict_fn=_uncertain_predict,
+            class_names={2: "fold"},
+            n_passes=4,
+            min_conf=0.15,
+            prob_threshold=0.15,
+            ood_area_frac=0.60,
+        )
+
+        poly_pat = PolygonPattern.from_shape("l_gusset", 96, 84, angle_step_deg=90.0)
+        rot = rasterize_polygon_mask(poly_pat.vertices_px, 0.0)
+        self.assertGreater(rot.area_px, 0)
+        self.assertLess(rot.area_px, rot.pw * rot.ph)
+
+        comp = compare_orders_on_hide(
+            hide,
+            mc_res,
+            strict_order_id="ORD-AUTO-001",
+            permissive_order_id="ORD-FOOT-004",
+            pattern=poly_pat,
+            packing_weight=12.0,
+        )
+        self.assertIsNotNone(comp.strict_plan.best_placement)
+        self.assertGreater(len(comp.strict_plan.packed_placements), 1)
+        self.assertGreater(len(comp.shared_candidate_table), 0)
+
+        vis = render_nesting_comparison(rgb, hide, mc_res, comp)
+        self.assertEqual(vis.ndim, 3)
+        single = render_single_order_nesting(rgb, hide, comp.strict_plan)
+        self.assertEqual(single.ndim, 3)
 
 
 if __name__ == "__main__":

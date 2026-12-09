@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 from collections import OrderedDict
 from collections.abc import Callable
+import inspect
 import io
 import json
 from pathlib import Path
@@ -41,9 +42,11 @@ from experiments.gcode import (
     save_plotter_calibration,
 )
 from experiments.nesting import (
+    POLYGON_SHAPE_PRESETS,
     CuttingPattern,
     OrderProfileStore,
     compare_orders_on_hide,
+    list_polygon_presets,
     optimize_pattern_placement,
     render_nesting_comparison,
     render_single_order_nesting,
@@ -191,6 +194,7 @@ def _build_calibrated_hide(
         belt_roi_points=cal.belt_roi_points,
         empty_belt_rgb=empty_belt_rgb,
         empty_belt_tol=cal.empty_belt_tol,
+        allow_multi_component=True,
     )
     raw_bin = (np.asarray(raw_mask) > 0).astype(np.uint8)
     silhouette = fill_outer_contour(raw_bin)
@@ -216,43 +220,84 @@ def _build_calibrated_hide(
 
 
 class _PersistentModelSession:
-    """Holds one active preset's models in memory and unloads cleanly on switch/request."""
+    """Holds loaded models in memory across inspect/nesting runs until explicitly unloaded."""
 
     def __init__(self) -> None:
         self.preset: str | None = None
         self.hide_method: str | None = None
         self.runner_obj: Any | None = None
         self._ref_key: bytes | None = None
+        self._shared_stages: dict[str, Any] = {}
+        self._hybrid_runners: dict[tuple[str, str], HybridPipeline] = {}
+        self._baseline_runner: BaselineRunner | None = None
 
     def status_dict(self) -> dict[str, Any]:
-        stages: list[str] = []
-        if self.runner_obj is not None:
-            if hasattr(self.runner_obj, "loaded_stage_names"):
-                stages = list(self.runner_obj.loaded_stage_names())
-            else:
-                stages = ["baseline_rfdetr"]
+        stage_names = set(self._shared_stages.keys())
+        if self._baseline_runner is not None:
+            stage_names.add("baseline_rfdetr")
+        if self.runner_obj is not None and hasattr(self.runner_obj, "loaded_stage_names"):
+            stage_names.update(self.runner_obj.loaded_stage_names())
+        stages = sorted(stage_names)
+        loaded = bool(stages or self.runner_obj is not None or self._baseline_runner is not None)
         mem = get_memory_stats_mb(select_device(None))
         return {
-            "loaded": self.runner_obj is not None,
-            "preset": self.preset,
+            "loaded": loaded,
+            "preset": self.preset or ("nesting" if loaded else None),
             "hide_method": self.hide_method,
             "stages": stages,
-            "rss_mb": round(float(mem.get("rss_mb", 0.0)), 1),
+            "rss_mb": round(float(mem.get("process_rss_mb", mem.get("rss_mb", 0.0))), 1),
             "device_allocated_mb": round(float(mem.get("device_allocated_mb", 0.0)), 1),
         }
 
     def unload(self) -> dict[str, Any]:
-        if self.runner_obj is not None:
-            try:
-                if hasattr(self.runner_obj, "unload"):
-                    self.runner_obj.unload()
-            finally:
-                self.runner_obj = None
-                self.preset = None
-                self.hide_method = None
-                self._ref_key = None
+        seen_ids: set[int] = set()
+        for stage_obj in list(self._shared_stages.values()):
+            if stage_obj is None or id(stage_obj) in seen_ids:
+                continue
+            seen_ids.add(id(stage_obj))
+            if hasattr(stage_obj, "unload"):
+                try:
+                    stage_obj.unload()
+                except Exception:
+                    pass
+        self._shared_stages.clear()
+        self._hybrid_runners.clear()
+
+        for obj in (self._baseline_runner, self.runner_obj):
+            if obj is not None and id(obj) not in seen_ids:
+                seen_ids.add(id(obj))
+                if hasattr(obj, "unload"):
+                    try:
+                        obj.unload()
+                    except Exception:
+                        pass
+
+        self._baseline_runner = None
+        self.runner_obj = None
+        self.preset = None
+        self.hide_method = None
+        self._ref_key = None
         clear_device_cache(select_device(None))
         return self.status_dict()
+
+    def get_hide_segmenter(self, method: str, device: Any) -> Any:
+        key = f"hide:{method}"
+        if key not in self._shared_stages:
+            if method == "sam3":
+                self._shared_stages[key] = Sam3HideSegmenter(device=device)
+            else:
+                self._shared_stages[key] = Sam2HideSegmenter(device=device)
+        return self._shared_stages[key]
+
+    def get_nesting_rfdetr(self, device: Any) -> RFDETRProposer:
+        key = "rfdetr_mc"
+        if key not in self._shared_stages:
+            rf_prop = RFDETRProposer(device=device, min_conf=0.18, optimize=False)
+            rf_prop.load()
+            self._shared_stages[key] = rf_prop
+        else:
+            self._shared_stages[key].load()
+        return self._shared_stages[key]
 
     def run(
         self,
@@ -274,27 +319,25 @@ class _PersistentModelSession:
             else:
                 effective_hide = "lab"
 
-        # Switch presets cleanly: unload previous preset before loading a different one.
         target_hide_key = "baseline" if preset == "baseline" else effective_hide
-        if self.runner_obj is not None and (
-            self.preset != preset or self.hide_method != target_hide_key
-        ):
-            self.unload()
 
         if preset == "baseline":
-            if self.runner_obj is None:
-                self.runner_obj = BaselineRunner()
-                self.preset = "baseline"
-                self.hide_method = "baseline"
-            return self.runner_obj.inspect_rgb(
+            if self._baseline_runner is None:
+                self._baseline_runner = BaselineRunner()
+            self.runner_obj = self._baseline_runner
+            self.preset = "baseline"
+            self.hide_method = "baseline"
+            return self._baseline_runner.inspect_rgb(
                 image_rgb,
                 source_name=image_name,
                 min_conf=thresholds.get("rfdetr_min_conf"),
             )
 
         ref_key = reference_rgb.tobytes() if reference_rgb is not None else None
-        if self.runner_obj is None:
-            self.runner_obj = HybridPipeline(
+        runner_key = (preset, effective_hide)
+        hybrid_runner = self._hybrid_runners.get(runner_key)
+        if hybrid_runner is None:
+            hybrid_runner = HybridPipeline(
                 preset=preset,
                 hide_method=None if effective_hide in {"auto", "calibrated"} else effective_hide,
                 unload_between_stages=False,
@@ -303,12 +346,11 @@ class _PersistentModelSession:
                 dinov2_anomaly_thresh=thresholds.get("dinov2_anomaly_thresh"),
                 sam3_threshold=thresholds.get("sam3_threshold"),
                 single_source_min_conf=thresholds.get("single_source_min_conf"),
+                shared_stages=self._shared_stages,
             )
-            self.preset = preset
-            self.hide_method = target_hide_key
-            self._ref_key = ref_key
+            self._hybrid_runners[runner_key] = hybrid_runner
         else:
-            self.runner_obj.update_runtime_options(
+            hybrid_runner.update_runtime_options(
                 rfdetr_min_conf=thresholds.get("rfdetr_min_conf"),
                 dinov2_anomaly_thresh=thresholds.get("dinov2_anomaly_thresh"),
                 sam3_threshold=thresholds.get("sam3_threshold"),
@@ -316,9 +358,16 @@ class _PersistentModelSession:
                 reference_images_rgb=[reference_rgb] if reference_rgb is not None else None,
                 clear_reference=(reference_rgb is None and self._ref_key is not None),
             )
-            self._ref_key = ref_key
 
-        return self.runner_obj.inspect_rgb(
+        if reference_rgb is None and self._ref_key is not None:
+            hybrid_runner.update_runtime_options(clear_reference=True)
+
+        self.runner_obj = hybrid_runner
+        self.preset = preset
+        self.hide_method = target_hide_key
+        self._ref_key = ref_key
+
+        return hybrid_runner.inspect_rgb(
             image_rgb,
             source_name=image_name,
             hide_override=hide_override,
@@ -409,7 +458,7 @@ def create_app(
             "stages": (
                 ["mock_stage"] if getattr(app.state, "_mock_loaded_preset", None) else []
             ),
-            "rss_mb": round(float(mem.get("rss_mb", 0.0)), 1),
+            "rss_mb": round(float(mem.get("process_rss_mb", mem.get("rss_mb", 0.0))), 1),
             "device_allocated_mb": round(float(mem.get("device_allocated_mb", 0.0)), 1),
         }
 
@@ -844,7 +893,12 @@ def create_app(
     @app.get("/api/nesting/profiles")
     async def nesting_profiles() -> JSONResponse:
         store = OrderProfileStore()
-        return JSONResponse({"profiles": [p.to_dict() for p in store.list_profiles()]})
+        return JSONResponse(
+            {
+                "profiles": [p.to_dict() for p in store.list_profiles()],
+                "pattern_shapes": list_polygon_presets(),
+            }
+        )
 
     @app.post("/api/nesting/compare")
     async def nesting_compare(
@@ -860,6 +914,8 @@ def create_app(
         dropout_p: float = Form(0.06),
         pattern_w_px: int | None = Form(None),
         pattern_h_px: int | None = Form(None),
+        pattern_shape: str = Form("rectangle"),
+        angle_step_deg: float | None = Form(None),
     ) -> JSONResponse:
         if mode not in {"compare", "single"}:
             raise HTTPException(status_code=400, detail=f"Invalid nesting mode '{mode}'.")
@@ -869,6 +925,18 @@ def create_app(
             raise HTTPException(status_code=400, detail="n_passes must be between 1 and 20.")
         if dropout_p < 0.0 or dropout_p >= 0.5:
             raise HTTPException(status_code=400, detail="dropout_p must be in [0.0, 0.5).")
+        shape_key = str(pattern_shape or "rectangle").strip().lower()
+        if shape_key not in POLYGON_SHAPE_PRESETS:
+            valid_shapes = ", ".join(POLYGON_SHAPE_PRESETS.keys())
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid pattern_shape '{pattern_shape}'. Available: {valid_shapes}",
+            )
+        if angle_step_deg is not None and (angle_step_deg < 5.0 or angle_step_deg > 180.0):
+            raise HTTPException(
+                status_code=400,
+                detail="angle_step_deg must be between 5.0 and 180.0 degrees.",
+            )
 
         if image is not None:
             image_rgb = _decode_upload_rgb(await image.read())
@@ -900,21 +968,30 @@ def create_app(
 
         with inference_lock:
             if nesting_runner is not None:
-                return JSONResponse(
-                    nesting_runner(
-                        image_rgb,
-                        image_name,
-                        strict_order_id if mode == "compare" else target_single_id,
-                        permissive_order_id,
-                        hide_method,
-                        n_passes,
-                        dropout_p,
-                        pattern_w_px,
-                        pattern_h_px,
+                runner_args: list[Any] = [
+                    image_rgb,
+                    image_name,
+                    strict_order_id if mode == "compare" else target_single_id,
+                    permissive_order_id,
+                    hide_method,
+                    n_passes,
+                    dropout_p,
+                    pattern_w_px,
+                    pattern_h_px,
+                ]
+                sig = inspect.signature(nesting_runner)
+                if "pattern_shape" in sig.parameters or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                ):
+                    return JSONResponse(
+                        nesting_runner(
+                            *runner_args,
+                            pattern_shape=shape_key,
+                            angle_step_deg=angle_step_deg,
+                        )
                     )
-                )
+                return JSONResponse(nesting_runner(*runner_args))
 
-            session.unload()
             dev = select_device(None)
 
             upstream_defects: list[RefinedDefect] = []
@@ -934,19 +1011,11 @@ def create_app(
                 ):
                     hide_res = _build_calibrated_hide(image_rgb, cal_snapshot, empty_belt_snapshot)
                 elif hide_method == "sam3":
-                    hide_seg = Sam3HideSegmenter(device=dev)
-                    try:
-                        hide_res = hide_seg.segment(image_rgb)
-                    finally:
-                        hide_seg.unload()
-                        clear_device_cache(dev)
+                    hide_seg = session.get_hide_segmenter("sam3", dev)
+                    hide_res = hide_seg.segment(image_rgb)
                 elif hide_method in {"auto", "sam2"}:
-                    hide_seg = Sam2HideSegmenter(device=dev)
-                    try:
-                        hide_res = hide_seg.segment(image_rgb)
-                    finally:
-                        hide_seg.unload()
-                        clear_device_cache(dev)
+                    hide_seg = session.get_hide_segmenter("sam2", dev)
+                    hide_res = hide_seg.segment(image_rgb)
                 else:
                     hide_res = LabBaselineHideSegmenter().segment(image_rgb)
 
@@ -971,31 +1040,33 @@ def create_app(
                         )
                     )
 
-            rf_prop = RFDETRProposer(device=dev, min_conf=0.18, optimize=False)
-            try:
-                rf_prop.load()
-                mc_res = run_mc_dropout_segmentation(
-                    image_rgb,
-                    hide_res,
-                    rfdetr_model=rf_prop._model,
-                    n_passes=n_passes,
-                    dropout_p=dropout_p,
-                    min_conf=0.18,
-                    prob_threshold=0.18,
-                    deterministic_defects=upstream_defects,
-                )
-            finally:
-                rf_prop.unload()
-                clear_device_cache(dev)
+            rf_prop = session.get_nesting_rfdetr(dev)
+            mc_res = run_mc_dropout_segmentation(
+                image_rgb,
+                hide_res,
+                rfdetr_model=rf_prop._model,
+                n_passes=n_passes,
+                dropout_p=dropout_p,
+                min_conf=0.18,
+                prob_threshold=0.18,
+                deterministic_defects=upstream_defects,
+            )
 
             pattern = (
-                CuttingPattern(
-                    name="Cutting Panel",
-                    width_px=int(pattern_w_px),
-                    height_px=int(pattern_h_px),
+                CuttingPattern.from_shape(
+                    shape_key,
+                    int(pattern_w_px),
+                    int(pattern_h_px),
+                    name=f"Cutting Panel ({shape_key})",
+                    angle_step_deg=angle_step_deg,
                 )
                 if (pattern_w_px and pattern_h_px)
-                else CuttingPattern.from_hide_fraction(hide_res, name="Cutting Panel")
+                else CuttingPattern.from_hide_fraction(
+                    hide_res,
+                    name=f"Cutting Panel ({shape_key})",
+                    shape=shape_key,
+                    angle_step_deg=angle_step_deg,
+                )
             )
 
             if mode == "single":
@@ -1008,6 +1079,7 @@ def create_app(
                         "mc_dropout": mc_res.to_dict(),
                         "plan": plan.to_dict(),
                         "single_image": _encode_rgb_data_uri(single_rgb, fmt="PNG"),
+                        "model_status": session.status_dict(),
                     }
                 )
 
@@ -1032,6 +1104,7 @@ def create_app(
                     "comparison_image": _encode_rgb_data_uri(vis_rgb, fmt="PNG"),
                     "strict_image": _encode_rgb_data_uri(strict_rgb, fmt="PNG"),
                     "permissive_image": _encode_rgb_data_uri(perm_rgb, fmt="PNG"),
+                    "model_status": session.status_dict(),
                 }
             )
 

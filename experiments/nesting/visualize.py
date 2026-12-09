@@ -30,6 +30,40 @@ def _put_header(panel: np.ndarray, title: str, subtitle: str) -> np.ndarray:
     return np.vstack([bar, panel])
 
 
+def _polygon_label_anchor(
+    placement: PlacementCandidate,
+    canvas_shape: tuple[int, int],
+    tw: int,
+    th: int,
+) -> tuple[int, int]:
+    """Choose a label origin inside the placement polygon (even for concave shapes)."""
+    h, w = canvas_shape
+    x1, y1, x2, y2 = placement.box_xyxy
+    if len(placement.polygon_xy) < 3:
+        tx = max(6, min(x1 + 6, w - tw - 10))
+        ty = max(th + 8, min(y1 + th + 8, h - 8))
+        return tx, ty
+
+    pts = np.asarray(placement.polygon_xy, dtype=np.float32)
+    cx, cy = float(placement.center_xy[0]), float(placement.center_xy[1])
+    if cv2.pointPolygonTest(pts, (cx, cy), False) >= 0:
+        ax, ay = cx, cy
+    else:
+        bw = max(4, x2 - x1)
+        bh = max(4, y2 - y1)
+        mask = np.zeros((bh + 2, bw + 2), dtype=np.uint8)
+        local_pts = np.round(pts - np.array([x1 - 1, y1 - 1], dtype=np.float32)).astype(np.int32)
+        cv2.fillPoly(mask, [local_pts], 1)
+        dist = cv2.distanceTransform(mask, cv2.DIST_L2, 3)
+        iy, ix = np.unravel_index(int(np.argmax(dist)), dist.shape)
+        ax = float(x1 - 1 + ix)
+        ay = float(y1 - 1 + iy)
+
+    tx = max(6, min(int(round(ax - tw * 0.5)), w - tw - 10))
+    ty = max(th + 8, min(int(round(ay + th * 0.5)), h - 8))
+    return tx, ty
+
+
 def _draw_placement(
     canvas: np.ndarray,
     placement: PlacementCandidate,
@@ -37,16 +71,22 @@ def _draw_placement(
     label: str,
     thickness: int,
 ) -> None:
-    x1, y1, x2, y2 = placement.box_xyxy
     overlay = canvas.copy()
-    cv2.rectangle(overlay, (x1, y1), (x2, y2), color, -1)
-    canvas[:] = cv2.addWeighted(overlay, 0.24, canvas, 0.76, 0.0)
-    cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thickness)
+    if len(placement.polygon_xy) >= 3:
+        pts = np.round(np.asarray(placement.polygon_xy, dtype=np.float32)).astype(np.int32)
+        cv2.fillPoly(overlay, [pts], color)
+        canvas[:] = cv2.addWeighted(overlay, 0.24, canvas, 0.76, 0.0)
+        cv2.polylines(canvas, [pts], isClosed=True, color=color, thickness=thickness, lineType=cv2.LINE_AA)
+    else:
+        x1, y1, x2, y2 = placement.box_xyxy
+        cv2.rectangle(overlay, (x1, y1), (x2, y2), color, -1)
+        canvas[:] = cv2.addWeighted(overlay, 0.24, canvas, 0.76, 0.0)
+        cv2.rectangle(canvas, (x1, y1), (x2, y2), color, thickness)
+
     font = cv2.FONT_HERSHEY_SIMPLEX
     fs = max(0.45, min(0.85, canvas.shape[1] / 1100.0))
     (tw, th), _ = cv2.getTextSize(label, font, fs, 2)
-    tx = max(6, min(x1 + 6, canvas.shape[1] - tw - 10))
-    ty = max(th + 8, min(y1 + th + 8, canvas.shape[0] - 8))
+    tx, ty = _polygon_label_anchor(placement, canvas.shape[:2], tw, th)
     cv2.rectangle(canvas, (tx - 4, ty - th - 4), (tx + tw + 4, ty + 6), (15, 23, 42), -1)
     cv2.putText(canvas, label, (tx, ty), font, fs, color, 2, cv2.LINE_AA)
 
@@ -82,16 +122,26 @@ def _render_plan_panel(
             cv2.drawContours(canvas, icnts, -1, col, line_w)
 
     # Draw packed multi-panel placements subtly, then highlight best primary placement
+    multi_rot = len(plan.pattern.angles_deg) > 2 or any(
+        abs(a % 90.0) > 1e-3 and abs((a % 90.0) - 90.0) > 1e-3
+        for a in plan.pattern.angles_deg
+    )
     for p in plan.packed_placements[1:]:
-        _draw_placement(canvas, p, (56, 189, 248), f"{p.candidate_id}", max(1, line_w - 1))
+        p_lbl = f"{p.candidate_id}@{int(round(p.angle_deg))}" if multi_rot else f"{p.candidate_id}"
+        _draw_placement(canvas, p, (56, 189, 248), p_lbl, max(1, line_w - 1))
 
     if plan.best_placement is not None:
         bp = plan.best_placement
+        best_lbl = (
+            f"BEST ({bp.total_cost:.2f}@{int(round(bp.angle_deg))})"
+            if multi_rot
+            else f"BEST ({bp.total_cost:.2f})"
+        )
         _draw_placement(
             canvas,
             bp,
             (16, 185, 129) if bp.compliant else (245, 158, 11),
-            f"BEST ({bp.total_cost:.2f})",
+            best_lbl,
             line_w + 1,
         )
 
@@ -100,8 +150,9 @@ def _render_plan_panel(
         if plan.best_placement is not None
         else "No feasible placement"
     )
+    shape_tag = f"{plan.pattern.shape} | " if getattr(plan.pattern, "shape", "rectangle") != "rectangle" else ""
     subtitle = (
-        f"{plan.profile.order_id} | tau={plan.profile.variance_tolerance:.4f} | "
+        f"{shape_tag}{plan.profile.order_id} | tau={plan.profile.variance_tolerance:.4f} | "
         f"Usable={plan.severity.usable_pct:.1f}% | {best_str}"
     )
     return _put_header(canvas, title, subtitle)

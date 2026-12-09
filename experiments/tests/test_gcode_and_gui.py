@@ -309,6 +309,91 @@ class TestStopInspectPlotterGuiApi(unittest.TestCase):
         self.assertEqual(counts["unloaded"], 3)
         self.assertEqual(pipe.loaded_stage_names(), [])
 
+    def test_persistent_session_keeps_models_across_presets_and_nesting(self) -> None:
+        from unittest.mock import patch
+        from experiments.gui.app import _PersistentModelSession
+        from experiments.gcode.calibration import PlotterCalibration
+
+        counts = {"hide": 0, "dinov2": 0, "rfdetr": 0, "gdino": 0, "sam2_refine": 0, "rfdetr_mc": 0, "unloaded": 0}
+        rgb = np.full((64, 64, 3), 90, dtype=np.uint8)
+        sil = np.ones((64, 64), dtype=np.uint8)
+        hide_res = HideSegmentationResult(
+            hide_mask=sil,
+            silhouette_mask=sil,
+            hole_candidates_mask=np.zeros((64, 64), dtype=np.uint8),
+            is_full_frame=True,
+            method="stub",
+        )
+
+        class _StubStage:
+            def __init__(self, key: str) -> None:
+                self.key = key
+                self._model = object()
+                self.min_conf = 0.2
+                self.anomaly_thresh = 0.55
+
+            def load(self) -> None:
+                pass
+
+            def segment(self, _rgb):
+                return hide_res
+
+            def score_map(self, _rgb, _hide):
+                return np.zeros((64, 64), dtype=np.float32), []
+
+            def propose(self, _rgb, _hide):
+                return []
+
+            def refine(self, _rgb, props, _hide):
+                return props
+
+            def unload(self) -> None:
+                counts["unloaded"] += 1
+
+        def _make_stage(key: str):
+            counts[key] += 1
+            return _StubStage(key)
+
+        session = _PersistentModelSession()
+        cal = PlotterCalibration()
+
+        with (
+            patch("experiments.pipelines.run_hybrid.HybridPipeline._make_hide_segmenter", side_effect=lambda: _make_stage("hide")),
+            patch("experiments.pipelines.run_hybrid.HybridPipeline._make_dinov2", side_effect=lambda: _make_stage("dinov2")),
+            patch("experiments.pipelines.run_hybrid.HybridPipeline._make_rfdetr", side_effect=lambda: _make_stage("rfdetr")),
+            patch("experiments.pipelines.run_hybrid.HybridPipeline._make_grounding_dino", side_effect=lambda: _make_stage("gdino")),
+            patch("experiments.pipelines.run_hybrid.HybridPipeline._make_sam2_refiner", side_effect=lambda: _make_stage("sam2_refine")),
+            patch("experiments.gui.app.Sam2HideSegmenter", side_effect=lambda **_kw: _make_stage("hide")),
+            patch("experiments.gui.app.RFDETRProposer", side_effect=lambda **_kw: _make_stage("rfdetr_mc")),
+        ):
+            session.run(rgb, "a.png", "fast_anomaly", "sam2", cal, None, None, {})
+            session.run(rgb, "b.png", "ungated", "sam2", cal, None, None, {})
+            # Shared stages (hide:sam2, dinov2, rfdetr) should only be constructed once across presets.
+            self.assertEqual(counts["hide"], 1)
+            self.assertEqual(counts["dinov2"], 1)
+            self.assertEqual(counts["rfdetr"], 1)
+            self.assertEqual(counts["gdino"], 1)
+            self.assertEqual(counts["sam2_refine"], 1)
+            self.assertEqual(counts["unloaded"], 0)
+
+            # Nesting should reuse cached hide:sam2 and keep rfdetr_mc across consecutive calls.
+            _ = session.get_hide_segmenter("sam2", "cpu")
+            _ = session.get_nesting_rfdetr("cpu")
+            _ = session.get_nesting_rfdetr("cpu")
+            self.assertEqual(counts["hide"], 1)
+            self.assertEqual(counts["rfdetr_mc"], 1)
+            self.assertEqual(counts["unloaded"], 0)
+
+            st = session.status_dict()
+            self.assertTrue(st["loaded"])
+            self.assertGreater(st["rss_mb"], 0.0)
+            self.assertIn("rfdetr_mc", st["stages"])
+
+            st_after = session.unload()
+            self.assertFalse(st_after["loaded"])
+            self.assertEqual(st_after["stages"], [])
+            self.assertEqual(counts["unloaded"], 6)
+
 
 if __name__ == "__main__":
     unittest.main()

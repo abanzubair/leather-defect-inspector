@@ -81,6 +81,7 @@ class Sam2DefectRefiner:
         hide_area: int,
         allow_large: bool,
         label: str = "",
+        is_full_frame: bool = True,
     ) -> tuple[np.ndarray | None, float]:
         """Clip mask to hide silhouette and reject background leaks or whole-hide collapses."""
         raw_bool = np.asarray(raw_mask) > 0
@@ -102,7 +103,8 @@ class Sam2DefectRefiner:
         if norm_lbl in {"hole", "poke", "puncture", "through_hole"}:
             max_frac = min(self.max_defect_hide_frac, 0.05)
         elif not allow_large:
-            max_frac = min(self.max_defect_hide_frac, 0.10)
+            non_exempt_cap = 0.10 if is_full_frame else 0.06
+            max_frac = min(self.max_defect_hide_frac, non_exempt_cap)
         else:
             max_frac = self.max_defect_hide_frac
 
@@ -159,10 +161,11 @@ class Sam2DefectRefiner:
         for prop in proposals:
             allow_large = self._is_large_exempt(prop.label)
 
+            is_full = bool(hide.is_full_frame)
             # Topological hole masks are exact geometric cutouts; preserve them directly.
             if prop.source == "topology_hole" and prop.mask is not None:
                 valid_mask, inside_frac = self._validate_candidate_mask(
-                    prop.mask, silhouette_bool, hide_area, allow_large, prop.label
+                    prop.mask, silhouette_bool, hide_area, allow_large, prop.label, is_full_frame=is_full
                 )
                 if valid_mask is None:
                     continue
@@ -229,7 +232,7 @@ class Sam2DefectRefiner:
 
             for k in range(cand_masks.shape[0]):
                 valid_mask, inside_frac = self._validate_candidate_mask(
-                    cand_masks[k], silhouette_bool, hide_area, allow_large, prop.label
+                    cand_masks[k], silhouette_bool, hide_area, allow_large, prop.label, is_full_frame=is_full
                 )
                 if valid_mask is None:
                     continue
@@ -269,7 +272,7 @@ class Sam2DefectRefiner:
             # Fallback to original proposal mask if it was valid inside the hide.
             if prop.mask is not None:
                 valid_orig, inside_frac = self._validate_candidate_mask(
-                    prop.mask, silhouette_bool, hide_area, allow_large, prop.label
+                    prop.mask, silhouette_bool, hide_area, allow_large, prop.label, is_full_frame=is_full
                 )
                 if valid_orig is not None:
                     meta = dict(prop.metadata)

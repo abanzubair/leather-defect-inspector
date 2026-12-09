@@ -86,6 +86,7 @@ class HybridPipeline:
         dinov2_anomaly_thresh: float | None = None,
         sam3_threshold: float | None = None,
         single_source_min_conf: float | None = None,
+        shared_stages: dict[str, Any] | None = None,
     ) -> None:
         if preset not in VALID_PRESETS:
             raise ValueError(
@@ -129,7 +130,17 @@ class HybridPipeline:
             list(reference_images_rgb) if reference_images_rgb is not None else None
         )
         self.local_files_only = bool(local_files_only)
-        self._stages: dict[str, Any] = {}
+        self._stages: dict[str, Any] = shared_stages if shared_stages is not None else {}
+        self._sync_cached_stage_thresholds()
+
+    def _sync_cached_stage_thresholds(self) -> None:
+        l1_cfg = self.cfg.get("layer1_propose", {})
+        if "rfdetr" in self._stages and "rfdetr_min_conf" in l1_cfg:
+            self._stages["rfdetr"].min_conf = float(l1_cfg["rfdetr_min_conf"])
+        if "dinov2" in self._stages and "dinov2_anomaly_thresh" in l1_cfg:
+            self._stages["dinov2"].anomaly_thresh = float(l1_cfg["dinov2_anomaly_thresh"])
+        if "sam3" in self._stages and "sam3_threshold" in l1_cfg:
+            self._stages["sam3"].threshold = float(l1_cfg["sam3_threshold"])
 
     def _get_stage(self, key: str, factory: Any) -> Any:
         if not self.unload_between_stages and key in self._stages:
