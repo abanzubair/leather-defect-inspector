@@ -22,6 +22,8 @@ _CANONICAL_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("hole", ("hole", "puncture", "poke", "through_hole", "perforation")),
     ("cut", ("cut", "tear", "slash", "slit", "rip")),
     ("scratch", ("scratch", "scuff", "scrape", "abrasion")),
+    ("crack", ("crack", "crazing")),
+    ("peeling", ("peeling", "flaking", "delamination")),
     ("glue", ("glue", "adhesive", "residue")),
     ("color", ("color", "stain", "discoloration", "spot", "bleach", "dye")),
     ("fold", ("fold", "crease", "wrinkle")),

@@ -469,6 +469,59 @@ class TestHybridPipelineE2E(unittest.TestCase):
         self.assertEqual(len(single_defects), 1)
         self.assertEqual(single_defects[0].label, "cut")
 
+    def test_closeup_rescue_analysis_and_4k_standardization(self) -> None:
+        from experiments.stages.layer0_hide.sam2_hide import _analyze_closeup_leather
+        from experiments.stages.layer1_propose import (
+            canonicalize_defect_label,
+            rescale_box_and_mask,
+            standardize_large_hide_inputs,
+        )
+
+        # 1) Uniform close-up hide with small dark border strip should trigger close-up rescue.
+        closeup = np.full((256, 256, 3), (170, 170, 168), dtype=np.uint8)
+        closeup[:, 240:] = (35, 30, 28)
+        is_uniform, _, fg_pts, neg_pts, _ = _analyze_closeup_leather(closeup)
+        self.assertTrue(is_uniform)
+        self.assertGreaterEqual(len(fg_pts), 1)
+        self.assertGreaterEqual(len(neg_pts), 1)
+
+        # 2) Narrow strap on contrasting bright background must NOT trigger close-up rescue.
+        strap_scene = np.full((256, 256, 3), (242, 242, 242), dtype=np.uint8)
+        strap_scene[80:176, 20:236] = (90, 55, 35)
+        is_uniform_strap, _, _, _, _ = _analyze_closeup_leather(strap_scene)
+        self.assertFalse(is_uniform_strap)
+
+        # 3) Large >2500px hide standardization and coordinate roundtrip.
+        big_rgb = np.full((2304, 4096, 3), 120, dtype=np.uint8)
+        big_sil = np.ones((2304, 4096), dtype=np.uint8)
+        big_hide = HideSegmentationResult(
+            hide_mask=big_sil,
+            silhouette_mask=big_sil,
+            hole_candidates_mask=np.zeros((2304, 4096), dtype=np.uint8),
+            is_full_frame=True,
+            method="sam2_hide",
+        )
+        work_rgb, work_sil, orig_hw, was_resized = standardize_large_hide_inputs(big_rgb, big_hide)
+        self.assertTrue(was_resized)
+        self.assertEqual(orig_hw, (2304, 4096))
+        self.assertEqual(work_rgb.shape[:2], (1152, 2048))
+        self.assertEqual(work_sil.shape, (1152, 2048))
+
+        w_mask = np.zeros((1152, 2048), dtype=np.uint8)
+        w_mask[100:200, 300:400] = 1
+        out_box, out_mask = rescale_box_and_mask(
+            (300.0, 100.0, 400.0, 200.0), w_mask, (1152, 2048), (2304, 4096)
+        )
+        self.assertEqual(out_box, (600.0, 200.0, 800.0, 400.0))
+        self.assertIsNotNone(out_mask)
+        self.assertEqual(out_mask.shape, (2304, 4096))
+
+        # 4) Domain defect label canonicalization
+        self.assertEqual(canonicalize_defect_label("ease crack"), "crack")
+        self.assertEqual(canonicalize_defect_label("peeling leather"), "peeling")
+        self.assertEqual(canonicalize_defect_label("pinhole"), "hole")
+        self.assertEqual(normalize_defect_label("ease_crack"), "crack")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -254,6 +254,14 @@ class HybridPipeline:
         l1_cfg = self.cfg.get("layer1_propose", {})
         tile_cfg = self.cfg.get("tiling", {})
         prompt_groups = l1_cfg.get("grounding_dino_prompt_groups")
+        if not prompt_groups and l1_cfg.get("grounding_dino_prompts"):
+            terms = [str(t).strip() for t in l1_cfg["grounding_dino_prompts"] if str(t).strip()]
+            if terms:
+                mid = max(1, (len(terms) + 1) // 2)
+                prompt_groups = [
+                    ". ".join(terms[:mid]) + ".",
+                    *( [". ".join(terms[mid:]) + "."] if terms[mid:] else [] ),
+                ]
         return GroundingDINOProposer(
             model_id=str(
                 l1_cfg.get("grounding_dino_model_id", "IDEA-Research/grounding-dino-tiny")

@@ -99,6 +99,81 @@ def detect_full_frame_hide(
     return is_full, stats
 
 
+def _analyze_closeup_leather(
+    image_rgb: np.ndarray,
+) -> tuple[bool, np.ndarray, list[list[float]], list[list[float]], dict[str, float]]:
+    """Detect whether the central 60% is uniform leather and propose fg/bg anchor points.
+
+    Used as a sanity rescue when ``detect_full_frame_hide`` returns False due to
+    a small border table strip, shadow gradient, folded edge, or hand, causing
+    SAM 2.1 to lock onto the tiny border object instead of the leather sheet.
+    """
+    h, w = image_rgb.shape[:2]
+    small = cv2.resize(
+        np.asarray(image_rgb, dtype=np.uint8),
+        (256, 256),
+        interpolation=cv2.INTER_AREA,
+    )
+    lab = cv2.cvtColor(small.astype(np.float32) / 255.0, cv2.COLOR_RGB2LAB)
+    core = lab[51:205, 51:205].reshape(-1, 3)
+    center_med = np.median(core, axis=0)
+
+    core_dist = np.sqrt(
+        0.5 * (core[:, 0] - center_med[0]) ** 2
+        + (core[:, 1] - center_med[1]) ** 2
+        + (core[:, 2] - center_med[2]) ** 2
+    )
+    core_l_std = float(np.std(core[:, 0]))
+    core_p90_dist = float(np.percentile(core_dist, 90))
+    core_far_frac = float((core_dist > 14.0).mean())
+
+    full_dist = np.sqrt(
+        0.5 * (lab[..., 0] - center_med[0]) ** 2
+        + (lab[..., 1] - center_med[1]) ** 2
+        + (lab[..., 2] - center_med[2]) ** 2
+    )
+    full_match_frac = float((full_dist <= 16.0).mean())
+
+    is_uniform = bool(
+        core_l_std <= 10.5
+        and core_p90_dist <= 12.0
+        and core_far_frac <= 0.06
+        and full_match_frac >= 0.55
+    )
+
+    fg_points: list[list[float]] = []
+    for fx_n, fy_n in ((0.50, 0.50), (0.35, 0.35), (0.65, 0.35), (0.35, 0.65), (0.65, 0.65)):
+        px_s = int(round(fx_n * 255))
+        py_s = int(round(fy_n * 255))
+        if float(full_dist[py_s, px_s]) <= 12.0:
+            fg_points.append([fx_n * w, fy_n * h])
+    if not fg_points:
+        fg_points = [[0.50 * w, 0.50 * h]]
+
+    # Sample up to 4 well-separated outlier border points as negative anchors.
+    border_mask = np.ones((256, 256), dtype=bool)
+    border_mask[32:224, 32:224] = False
+    by, bx = np.where(border_mask & (full_dist >= 18.0))
+    neg_points: list[list[float]] = []
+    if by.size > 0:
+        order = np.argsort(full_dist[by, bx])[::-1]
+        for idx in order:
+            px = float((bx[idx] + 0.5) * w / 256.0)
+            py = float((by[idx] + 0.5) * h / 256.0)
+            if all(abs(px - ox) + abs(py - oy) > 0.18 * min(h, w) for ox, oy in neg_points):
+                neg_points.append([px, py])
+                if len(neg_points) >= 4:
+                    break
+
+    stats = {
+        "closeup_core_l_std": round(core_l_std, 3),
+        "closeup_core_p90_dist": round(core_p90_dist, 3),
+        "closeup_core_far_frac": round(core_far_frac, 4),
+        "closeup_full_match_frac": round(full_match_frac, 4),
+    }
+    return is_uniform, center_med, fg_points, neg_points, stats
+
+
 def build_full_frame_result(
     image_shape: tuple[int, int],
     method: str,
@@ -523,6 +598,52 @@ class Sam2HideSegmenter:
 
         return best_mask, best_score
 
+    def _run_sam2_multi_points(
+        self,
+        pil_img: Image.Image,
+        image_rgb: np.ndarray,
+        fg_points: list[list[float]],
+        neg_points: list[list[float]],
+    ) -> tuple[np.ndarray, float]:
+        """Run SAM 2.1 with explicit multi-point foreground and negative anchors."""
+        self._ensure_sam2_loaded()
+        assert self._sam2_processor is not None and self._sam2_model is not None
+
+        pts = [*fg_points, *neg_points]
+        lbls = [1] * len(fg_points) + [0] * len(neg_points)
+        proc_inputs = self._sam2_processor(
+            images=pil_img,
+            input_points=[[pts]],
+            input_labels=[[lbls]],
+            return_tensors="pt",
+        )
+        orig_sizes = proc_inputs["original_sizes"]
+        model_inputs = _cast_inputs(dict(proc_inputs), self.device, self.dtype)
+        with torch.no_grad():
+            out = self._sam2_model(**model_inputs, multimask_output=True)
+
+        masks = self._sam2_processor.post_process_masks(
+            out.pred_masks.detach().cpu(),
+            orig_sizes,
+        )[0]
+        iou_scores = out.iou_scores.detach().float().cpu()[0, 0]
+        # Prefer the largest valid mask among high-scoring candidates for full-sheet close-ups.
+        best_score = float(torch.max(iou_scores))
+        best_idx = int(torch.argmax(iou_scores))
+        best_mask = masks[0, best_idx].numpy().astype(np.uint8)
+        best_area = float(best_mask.sum())
+        for k in range(masks.shape[1]):
+            cand_score = float(iou_scores[k])
+            if cand_score >= best_score - 0.12:
+                cand_mask = masks[0, k].numpy().astype(np.uint8)
+                cand_area = float(cand_mask.sum())
+                if cand_area > best_area:
+                    best_idx = k
+                    best_mask = cand_mask
+                    best_score = cand_score
+                    best_area = cand_area
+        return best_mask, best_score
+
     @staticmethod
     def _validate_fg_mask(
         mask: np.ndarray,
@@ -718,6 +839,40 @@ class Sam2HideSegmenter:
         hole_candidates_mask = ((silhouette_mask > 0) & (hide_mask == 0)).astype(np.uint8)
 
         silhouette_frac = float(silhouette_mask.sum()) / float(total_px)
+
+        # Close-up hide rescue: if SAM 2 locked onto a tiny border strip/hand/flap
+        # while the central 60% is uniform low-variance leather, re-prompt in center
+        # or fall back to full-frame so the hide itself is never masked out.
+        rescue_meta: dict[str, Any] = {}
+        if silhouette_frac < 0.25:
+            is_closeup, _, cu_fg, cu_neg, cu_stats = _analyze_closeup_leather(rgb)
+            if is_closeup:
+                rescue_raw, rescue_iou = self._run_sam2_multi_points(
+                    pil_img, rgb, cu_fg, cu_neg
+                )
+                rescue_hide = self._keep_leather_components(rescue_raw, rgb)
+                rescue_sil = (fill_outer_contour(rescue_hide) > 0).astype(np.uint8)
+                rescue_frac = float(rescue_sil.sum()) / float(total_px)
+                rescue_meta = {
+                    **cu_stats,
+                    "closeup_rescue_triggered": True,
+                    "closeup_rescue_orig_frac": round(silhouette_frac, 4),
+                    "closeup_rescue_new_frac": round(rescue_frac, 4),
+                }
+                if rescue_frac < 0.35 or (rescue_frac >= 0.94 and not cu_neg):
+                    latency_ms = (time.perf_counter() - t0) * 1000.0
+                    return build_full_frame_result(
+                        (h, w),
+                        method=self.method_name,
+                        latency_ms=latency_ms,
+                        stats={**ff_stats, **rescue_meta, "closeup_full_frame_fallback": True},
+                    )
+                hide_mask = rescue_hide
+                silhouette_mask = rescue_sil
+                hole_candidates_mask = ((silhouette_mask > 0) & (hide_mask == 0)).astype(np.uint8)
+                silhouette_frac = rescue_frac
+                sam2_iou = float(rescue_iou)
+
         # Post-segmentation full-frame guard: if SAM2 covers >= 96% and border diff is small.
         if silhouette_frac >= 0.96 and ff_stats["perim_diff_frac"] < 0.20:
             latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -757,6 +912,7 @@ class Sam2HideSegmenter:
                 "silhouette_area_frac": silhouette_frac,
                 "hole_candidate_px": int(hole_candidates_mask.sum()),
                 "full_frame_guard": ff_stats,
+                **rescue_meta,
             },
         )
 

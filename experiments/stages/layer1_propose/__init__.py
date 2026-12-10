@@ -13,6 +13,8 @@ _CANONICAL_LABEL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("hole", ("hole", "puncture", "poke", "perforation")),
     ("cut", ("cut", "tear", "slash", "slit", "rip")),
     ("scratch", ("scratch", "scuff", "scuf", "scrape", "abrasion")),
+    ("crack", ("crack", "crazing")),
+    ("peeling", ("peeling", "flaking", "delamination")),
     ("glue", ("glue", "adhesive", "resin", "residue")),
     ("stain", ("stain", "discoloration", "color", "spot", "blemish", "mark")),
     ("fold", ("fold", "wrinkle", "crease", "rumple")),
@@ -74,6 +76,70 @@ def prepare_hide_masked_image(
     masked = image_rgb.copy()
     masked[~sil] = fill_rgb
     return masked
+
+
+def standardize_large_hide_inputs(
+    image_rgb: np.ndarray,
+    hide: HideSegmentationResult,
+    *,
+    trigger_long_edge: int = 2500,
+    target_long_edge: int = 2048,
+) -> tuple[np.ndarray, np.ndarray, tuple[int, int], bool]:
+    """Standardize very large (>2500 px) hide inputs to ~2048 px on the long edge.
+
+    Returns ``(work_rgb, work_sil_bool, orig_hw, was_resized)`` so tiled
+    proposers avoid 5x+ downscaling on 4K photos while staying fast on XPU.
+    """
+    h, w = image_rgb.shape[:2]
+    sil = np.asarray(hide.silhouette_mask) > 0
+    work_rgb = prepare_hide_masked_image(image_rgb, hide)
+
+    long_edge = max(h, w)
+    if long_edge <= trigger_long_edge:
+        return work_rgb, sil, (h, w), False
+
+    scale = float(target_long_edge) / float(long_edge)
+    new_w = max(1, int(round(w * scale)))
+    new_h = max(1, int(round(h * scale)))
+    resized_rgb = cv2.resize(work_rgb, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    resized_sil = (
+        cv2.resize(sil.astype(np.uint8), (new_w, new_h), interpolation=cv2.INTER_NEAREST) > 0
+    )
+    return np.ascontiguousarray(resized_rgb), resized_sil, (h, w), True
+
+
+def rescale_box_and_mask(
+    box_xyxy: tuple[float, float, float, float],
+    mask: np.ndarray | None,
+    work_hw: tuple[int, int],
+    orig_hw: tuple[int, int],
+) -> tuple[tuple[float, float, float, float], np.ndarray | None]:
+    """Map a box and optional binary mask from ``work_hw`` back to ``orig_hw``."""
+    wh, ww = work_hw
+    oh, ow = orig_hw
+    if (wh, ww) == (oh, ow):
+        return box_xyxy, mask
+
+    sx = float(ow) / float(max(1, ww))
+    sy = float(oh) / float(max(1, wh))
+    x1, y1, x2, y2 = box_xyxy
+    scaled_box = (
+        float(np.clip(x1 * sx, 0.0, float(ow))),
+        float(np.clip(y1 * sy, 0.0, float(oh))),
+        float(np.clip(x2 * sx, 0.0, float(ow))),
+        float(np.clip(y2 * sy, 0.0, float(oh))),
+    )
+    scaled_mask: np.ndarray | None = None
+    if mask is not None:
+        scaled_mask = (
+            cv2.resize(
+                (np.asarray(mask) > 0).astype(np.uint8),
+                (ow, oh),
+                interpolation=cv2.INTER_NEAREST,
+            )
+            > 0
+        ).astype(np.uint8)
+    return scaled_box, scaled_mask
 
 
 def interior_prompt_point(
@@ -160,4 +226,6 @@ __all__ = [
     "interior_prompt_point",
     "is_large_defect_exempt",
     "prepare_hide_masked_image",
+    "rescale_box_and_mask",
+    "standardize_large_hide_inputs",
 ]

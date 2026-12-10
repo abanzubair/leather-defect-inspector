@@ -37,17 +37,28 @@ layer1_propose:
     - "cut"
     - "tear"
     - "hole"
+    - "pinhole"
+    - "peeling"
     - "stain"
     - "glue"
     - "crease"
     - "fold"
     - "scuff"
+    - "flaking"
+    - "crack"
+    - "crazing"
+    - "abrasion"
+  grounding_dino_prompt_groups:
+    - "scratch. cut. tear. hole. pinhole. peeling."
+    - "stain. glue. crease. fold. flaking. crack. crazing. abrasion."
   sam3_model_id: "facebook/sam3"
   sam3_threshold: 0.30
   sam3_concepts:
     - "cut or tear"
-    - "scratch or scuff"
-    - "hole or puncture"
+    - "scratch or scuff or abrasion"
+    - "hole or puncture or pinhole"
+    - "peeling or flaking leather"
+    - "crack or crazing"
     - "glue or adhesive residue"
     - "stain or discoloration"
     - "fold or wrinkle"
@@ -56,7 +67,7 @@ layer1_propose:
   dinov2_k_neighbors: 5
   dinov2_exclude_radius: 2
   dinov2_anomaly_thresh: 0.55
-  dinov2_min_blob_area_px: 100
+  dinov2_min_blob_area_px: 64
 
 layer2_refine:
   sam2_model_id: "facebook/sam2.1-hiera-tiny"

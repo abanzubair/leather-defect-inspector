@@ -456,7 +456,7 @@ class DINOv2AnomalyProposer:
         use_reference: bool,
     ) -> list[DefectProposal]:
         hide_area = max(1, int(np.count_nonzero(valid_mask)))
-        min_area = max(self.min_blob_area_px, int(round(0.0006 * hide_area)))
+        min_area = max(self.min_blob_area_px, int(round(0.00005 * hide_area)))
 
         high_mask = anomaly_map >= self.anomaly_thresh
         if not np.any(high_mask):

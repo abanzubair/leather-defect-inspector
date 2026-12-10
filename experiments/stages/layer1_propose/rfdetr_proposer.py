@@ -19,7 +19,8 @@ from experiments.stages.layer1_propose import (
     clip_mask_and_box,
     interior_prompt_point,
     is_large_defect_exempt,
-    prepare_hide_masked_image,
+    rescale_box_and_mask,
+    standardize_large_hide_inputs,
 )
 
 _WORKSPACE_ROOT = Path(__file__).resolve().parents[3]
@@ -176,21 +177,38 @@ class RFDETRProposer:
         self.load()
         assert self._model is not None
 
-        h, w = image_rgb.shape[:2]
-        sil = np.asarray(hide.silhouette_mask) > 0
+        orig_sil = np.asarray(hide.silhouette_mask) > 0
+        if int(np.count_nonzero(orig_sil)) == 0:
+            return []
+
+        work_rgb, sil, orig_hw, was_resized = standardize_large_hide_inputs(image_rgb, hide)
+        h, w = work_rgb.shape[:2]
         hide_area = int(np.count_nonzero(sil))
         if hide_area == 0:
             return []
 
-        work_rgb = prepare_hide_masked_image(image_rgb, hide)
         ys, xs = np.nonzero(sil)
         roi_span = max(int(ys.max() - ys.min() + 1), int(xs.max() - xs.min() + 1))
-        eff_tile_size = max(self.tile_size, int(math.ceil(roi_span / 1.8))) if roi_span > int(1.5 * self.tile_size) else self.tile_size
+        if was_resized:
+            # Standardized ~2048 px hides use compact 640 px tiles (<= 9 tiles on 4K).
+            eff_tile_size = min(self.tile_size, 640)
+            eff_overlap = max(0.20, min(self.overlap, 0.25))
+            area_scale = float(h * w) / float(max(1, orig_hw[0] * orig_hw[1]))
+        else:
+            eff_tile_size = (
+                min(1024, max(self.tile_size, int(math.ceil(roi_span / 1.8))))
+                if roi_span > int(1.5 * self.tile_size)
+                else self.tile_size
+            )
+            eff_overlap = self.overlap
+            area_scale = 1.0
+        eff_min_area = max(4, int(round(self.min_area_px * area_scale)))
+
         tiles = generate_hide_tiles(
             (h, w),
             hide_mask=sil.astype(np.uint8),
             tile_size=eff_tile_size,
-            overlap=self.overlap,
+            overlap=eff_overlap,
             include_global=self.include_global,
         )
 
@@ -236,7 +254,7 @@ class RFDETRProposer:
                     full_box,
                     sil,
                     min_inside_frac=self.min_inside_frac,
-                    min_area_px=self.min_area_px,
+                    min_area_px=eff_min_area,
                 )
                 if clipped_box is None:
                     continue
@@ -259,19 +277,23 @@ class RFDETRProposer:
                 if area_frac > 0.06 and score < 0.35 and not is_large_defect_exempt(label):
                     continue
 
+                out_box, out_mask = rescale_box_and_mask(
+                    clipped_box, clipped_mask, (h, w), orig_hw
+                )
                 raw_proposals.append(
                     DefectProposal(
-                        box_xyxy=clipped_box,
+                        box_xyxy=out_box,
                         score=score,
                         label=label,
                         source="rfdetr",
-                        mask=clipped_mask,
-                        prompt_point_xy=interior_prompt_point(clipped_mask, clipped_box),
+                        mask=out_mask,
+                        prompt_point_xy=interior_prompt_point(out_mask, out_box),
                         metadata={
                             "tile": tile.as_tuple,
                             "is_global_tile": tile.is_global,
                             "inside_frac": inside_frac,
                             "area_frac": area_frac,
+                            "standardized_hw": (h, w) if was_resized else None,
                         },
                     )
                 )
