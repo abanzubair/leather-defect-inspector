@@ -660,10 +660,10 @@ def _is_metallic_snap_hardware(
     label: str,
     stats: dict[str, float],
     shape: dict[str, float],
-    is_full_frame: bool,
+    is_flat_hide: bool,
 ) -> bool:
-    """Detect shiny metallic snap buttons, rivets, and zipper/buckle pulls."""
-    if is_full_frame:
+    """Detect shiny metallic snap buttons, rivets, and zipper/buckle pulls on 3D products."""
+    if is_flat_hide:
         return False
 
     # Metallic zipper/buckle pulls: neutral grey/silver with sharp bright specular highlights.
@@ -701,9 +701,10 @@ def _passes_false_positive_gate(
     hide_area: int,
     stats: dict[str, float],
     shape: dict[str, float],
-    is_full_frame: bool,
+    is_flat_hide: bool,
     has_anomaly_map: bool,
     cfg: dict[str, Any],
+    image_area: int | None = None,
 ) -> tuple[bool, str]:
     """Validate defect evidence against local contrast, anomaly lift, hardware, and edge rules."""
     single_min = float(cfg.get("single_source_min_conf", 0.45))
@@ -711,9 +712,9 @@ def _passes_false_positive_gate(
     edge_margin_px = float(cfg.get("edge_stitch_margin_px", 20.0))
     hide_frac = area_px / max(1, hide_area)
 
-    # Reject bottom-edge phone watermarks on real-world photos.
+    # Reject bottom-edge phone watermarks on non-flat product photos.
     if (
-        not is_full_frame
+        not is_flat_hide
         and stats["cy_norm"] >= 0.88
         and area_px < 1500
         and stats["p90_L"] >= 82.0
@@ -722,16 +723,18 @@ def _passes_false_positive_gate(
         return False, "bottom_watermark_text"
 
     # Reject metallic snap buttons / rivets misread as holes.
-    if _is_metallic_snap_hardware(label, stats, shape, is_full_frame):
+    if _is_metallic_snap_hardware(label, stats, shape, is_flat_hide):
         return False, "metallic_snap_hardware"
 
-    # Reject oversized regions (>10% non-color, >5% hole, >12% non-full-frame color)
+    # Reject oversized regions (>10% non-color, >5% hole, >12% non-flat-hide color)
     # and large bloated boxes (>40k px or >4% of hide) that lack dense visual/anomaly support.
     if label == "hole" and hide_frac > 0.05:
         return False, "oversized_hole"
-    if not is_full_frame and hide_frac > 0.12:
+    if not is_flat_hide and hide_frac > 0.12:
         return False, "oversized_product_region"
-    if area_px > 40000 or hide_frac > 0.04:
+    eff_image_area = max(1, int(image_area) if image_area is not None else hide_area)
+    bloated_area_px = max(40000, int(0.025 * eff_image_area)) if is_flat_hide else 40000
+    if area_px > bloated_area_px or hide_frac > 0.04:
         has_dense_anom = has_anomaly_map and stats["anom_mean"] >= 0.10
         has_strong_visual = (
             stats["delta_E"] >= 10.0
@@ -741,8 +744,8 @@ def _passes_false_positive_gate(
         if not (has_dense_anom or has_strong_visual):
             return False, "bloated_low_density_region"
 
-    # Reject near-edge stitching lines & unconfirmed edge shadows on non-full-frame hides.
-    if not is_full_frame and stats["median_edge_dist"] < edge_margin_px:
+    # Reject near-edge stitching lines & unconfirmed edge shadows on 3D products/panels.
+    if not is_flat_hide and stats["median_edge_dist"] < edge_margin_px:
         if label == "hole" and "topology_hole" not in sources and stats["anom_mean"] < 0.15:
             return False, "near_edge_unconfirmed_hole"
         if label not in {"hole", "cut"}:
@@ -751,9 +754,9 @@ def _passes_false_positive_gate(
             if shape["elongation"] >= 3.2 and stats["delta_E"] < 14.0 and fused_conf < 0.65:
                 return False, "near_edge_stitch_elongated"
 
-    # Reject gentle embossing/lighting shading on non-full-frame products/belts.
+    # Reject gentle embossing/lighting shading on 3D products/belts.
     if (
-        not is_full_frame
+        not is_flat_hide
         and label == "fold"
         and stats["edge_ratio"] < 1.20
         and stats["z_contrast"] < 1.45
@@ -776,7 +779,7 @@ def _passes_false_positive_gate(
             return False, "multi_source_low_conf"
         if "topology_hole" in sources:
             if (
-                not is_full_frame
+                not is_flat_hide
                 and area_px < 1000
                 and has_anomaly_map
                 and stats["anom_peak"] < 0.05
@@ -804,7 +807,7 @@ def _passes_false_positive_gate(
     if only_src == "topology_hole":
         if best_raw >= 0.48:
             if (
-                not is_full_frame
+                not is_flat_hide
                 and area_px < 1000
                 and has_anomaly_map
                 and stats["anom_peak"] < 0.05
@@ -841,13 +844,24 @@ def _passes_false_positive_gate(
         if (
             best_raw >= 0.18
             and has_anomaly_map
-            and (is_full_frame or stats["median_edge_dist"] >= 18.0)
+            and (is_flat_hide or stats["median_edge_dist"] >= 18.0)
             and stats["anom_peak"] >= 0.55
             and stats["anom_lift"] >= 0.25
             and stats["edge_ratio"] >= 2.0
             and stats["z_contrast"] >= 1.60
         ):
             return True, "single_gdino_strong_anomaly_edge_verified"
+        if (
+            is_flat_hide
+            and best_raw >= 0.30
+            and has_anomaly_map
+            and stats["anom_peak"] >= 0.45
+            and stats["anom_lift"] >= 0.25
+            and stats["z_contrast"] >= 2.20
+            and stats["edge_ratio"] >= 1.50
+            and stats["delta_E"] >= 6.0
+        ):
+            return True, "single_gdino_flat_anomaly_contrast_verified"
         if best_raw < max(0.42, single_min):
             return False, "gdino_low_conf"
         if has_anomaly_map and stats["anom_peak"] >= 0.48 and stats["z_contrast"] >= 1.40:
@@ -859,7 +873,7 @@ def _passes_false_positive_gate(
     if only_src == "dinov2_anomaly":
         if best_raw < max(0.55, single_min):
             return False, "dinov2_low_conf"
-        if not is_full_frame:
+        if not is_flat_hide:
             # 3D leather products (bags/belts) have natural lighting & hardware curvature;
             # require very strong unconfirmed anomaly + sharp edge + color jump.
             if (
@@ -870,8 +884,8 @@ def _passes_false_positive_gate(
             ):
                 return True, "single_dinov2_product_strong"
             return False, "dinov2_product_unconfirmed"
-        # Single-source DINOv2 anomaly must visibly stand out from surrounding grain
-        # so clean pebbled hides (test4, mvtec_good, test1) stay at 0 FPs.
+        # Single-source DINOv2 anomaly on flat hides must visibly stand out from
+        # surrounding grain so clean pebbled hides (test4, mvtec_good, test1) stay at 0 FPs.
         if (stats["z_contrast"] >= 1.65 or stats["delta_E"] >= 8.0) and stats["anom_lift"] >= 0.14:
             return True, "single_dinov2_strong_contrast"
         if best_raw >= 0.72 and stats["edge_ratio"] >= 1.45 and stats["anom_lift"] >= 0.12:
@@ -957,10 +971,10 @@ def _suppress_collinear_belt_holes(
     silhouette_bool: np.ndarray,
     image_shape: tuple[int, int],
     hide_area: int,
-    is_full_frame: bool,
+    is_flat_hide: bool,
 ) -> list[RefinedDefect]:
     """Suppress collinear belt/punch holes across hole/glue/poke/surface_anomaly candidates."""
-    if is_full_frame or not defects:
+    if is_flat_hide or not defects:
         return defects
 
     h, w = image_shape
@@ -1055,6 +1069,13 @@ def fuse_and_filter(
         return []
 
     h, w = image_rgb.shape[:2]
+    sil_frac = float(hide_area) / float(max(1, h * w))
+    # Rescued close-up hides and >=85%-frame hides are flat leather sheets, not 3D bags/belts.
+    is_flat_hide = bool(
+        hide.is_full_frame
+        or (hide.metadata or {}).get("closeup_rescue_triggered")
+        or sil_frac >= 0.85
+    )
     max_defect_hide_frac = min(float(cfg.get("max_defect_hide_frac", 0.25)), 0.10)
     large_ok_labels = tuple(cfg.get("large_ok_labels", ("color", "stain", "discoloration")))
     min_area_px = int(cfg.get("min_defect_area_px", 20))
@@ -1070,7 +1091,7 @@ def fuse_and_filter(
         if area < min_area_px:
             continue
         is_exempt = _is_large_exempt(norm_lbl, large_ok_labels)
-        eff_max_frac = 0.25 if (is_exempt and hide.is_full_frame) else (0.12 if is_exempt else (0.05 if norm_lbl == "hole" else max_defect_hide_frac))
+        eff_max_frac = 0.25 if (is_exempt and is_flat_hide) else (0.12 if is_exempt else (0.05 if norm_lbl == "hole" else max_defect_hide_frac))
         if (area / hide_area) > eff_max_frac:
             continue
         prepared.append(
@@ -1167,9 +1188,10 @@ def fuse_and_filter(
             hide_area=hide_area,
             stats=stats,
             shape=shape,
-            is_full_frame=bool(hide.is_full_frame),
+            is_flat_hide=is_flat_hide,
             has_anomaly_map=(amap_norm is not None),
             cfg=cfg,
+            image_area=h * w,
         )
         if not passed:
             continue
@@ -1216,7 +1238,7 @@ def fuse_and_filter(
         silhouette_bool=silhouette_bool,
         image_shape=(h, w),
         hide_area=hide_area,
-        is_full_frame=bool(hide.is_full_frame),
+        is_flat_hide=is_flat_hide,
     )
     for idx, defect in enumerate(final_defects, start=1):
         defect.defect_id = idx

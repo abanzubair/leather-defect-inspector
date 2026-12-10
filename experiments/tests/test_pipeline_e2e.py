@@ -221,6 +221,88 @@ class TestLayer2FusionGate(unittest.TestCase):
             f"Centroid {(cx, cy)} must lie inside the C-shaped defect mask",
         )
 
+    def test_rescued_flat_hide_gating_vs_3d_product_mode(self) -> None:
+        h, w = 256, 256
+        # Textured warm leather with moderate vertical crack (delta_E ~ 9, below 3D 15.0 bar).
+        rng = np.random.default_rng(7)
+        rgb = np.full((h, w, 3), (140, 100, 72), dtype=np.uint8)
+        noise = rng.integers(-4, 5, size=(h, w, 3), dtype=np.int16)
+        rgb = np.clip(rgb.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+
+        crack_mask = np.zeros((h, w), dtype=np.uint8)
+        crack_mask[60:180, 125:131] = 1
+        rgb[crack_mask > 0] = (115, 80, 56)
+
+        amap = np.full((h, w), 0.05, dtype=np.float32)
+        amap[crack_mask > 0] = 0.72
+
+        prop = DefectProposal(
+            box_xyxy=(125.0, 60.0, 131.0, 180.0),
+            score=0.74,
+            label="surface_anomaly",
+            source="dinov2_anomaly",
+            mask=crack_mask,
+        )
+
+        # 1) Rescued close-up hide (is_full_frame=False, closeup_rescue_triggered=True, sil_frac ~0.64)
+        # must use flat-hide gating and keep the single-source DINOv2 crack detection.
+        sil_64 = np.zeros((h, w), dtype=np.uint8)
+        sil_64[26:230, 26:230] = 1
+        rescued_hide = HideSegmentationResult(
+            hide_mask=sil_64,
+            silhouette_mask=sil_64,
+            hole_candidates_mask=np.zeros((h, w), dtype=np.uint8),
+            is_full_frame=False,
+            method="sam2_hide",
+            metadata={"closeup_rescue_triggered": True},
+        )
+        rescued_defects = fuse_and_filter(rgb, [prop], rescued_hide, anomaly_map=amap)
+        self.assertEqual(len(rescued_defects), 1)
+        self.assertTrue(rescued_defects[0].metadata["gate_reason"].startswith("single_dinov2_strong_"))
+
+        # 2) Non-full-frame hide covering >= 85% of the frame (without rescue flag) also uses flat-hide rules.
+        sil_90 = np.zeros((h, w), dtype=np.uint8)
+        sil_90[6:250, 6:250] = 1
+        large_flat_hide = HideSegmentationResult(
+            hide_mask=sil_90,
+            silhouette_mask=sil_90,
+            hole_candidates_mask=np.zeros((h, w), dtype=np.uint8),
+            is_full_frame=False,
+            method="sam2_hide",
+        )
+        large_defects = fuse_and_filter(rgb, [prop], large_flat_hide, anomaly_map=amap)
+        self.assertEqual(len(large_defects), 1)
+
+        # 3) Standard non-full-frame 3D product/panel (sil_frac ~0.64, no rescue flag) stays strict.
+        product_hide = HideSegmentationResult(
+            hide_mask=sil_64,
+            silhouette_mask=sil_64,
+            hole_candidates_mask=np.zeros((h, w), dtype=np.uint8),
+            is_full_frame=False,
+            method="sam2_hide",
+        )
+        product_defects = fuse_and_filter(rgb, [prop], product_hide, anomaly_map=amap)
+        self.assertEqual(product_defects, [])
+
+        # 4) Rescued flat hide also accepts an anomaly+contrast-confirmed GDINO crack (score 0.39)
+        # while 3D-product mode stays strict unless edge_ratio >= 2.0 and anom_peak >= 0.55.
+        gd_amap = np.full((h, w), 0.05, dtype=np.float32)
+        gd_amap[crack_mask > 0] = 0.50
+        gd_prop = DefectProposal(
+            box_xyxy=(125.0, 60.0, 131.0, 180.0),
+            score=0.39,
+            label="crack",
+            source="grounding_dino",
+            mask=crack_mask,
+        )
+        gd_rescued = fuse_and_filter(rgb, [gd_prop], rescued_hide, anomaly_map=gd_amap)
+        self.assertEqual(len(gd_rescued), 1)
+        self.assertEqual(
+            gd_rescued[0].metadata["gate_reason"],
+            "single_gdino_flat_anomaly_contrast_verified",
+        )
+        self.assertEqual(fuse_and_filter(rgb, [gd_prop], product_hide, anomaly_map=gd_amap), [])
+
 
 class TestHybridPipelineE2E(unittest.TestCase):
     def test_invalid_preset_raises(self) -> None:

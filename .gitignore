@@ -21,6 +21,17 @@ __pycache__/
 experiments/eval/results/
 outputs/
 
+# Generated training datasets, pre-labels, runs & archives
+experiments/training/prelabels_coco/
+experiments/training/tiled_dataset*/
+experiments/training/runs/
+experiments/training/*.zip
+runs/
+*.zip
+*.tar.gz
+*.log
+.ipynb_checkpoints/
+
 # Local machine-specific GUI calibration & empty-belt captures
 experiments/gui/calibration_profile/
 
