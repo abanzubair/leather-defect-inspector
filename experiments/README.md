@@ -19,7 +19,7 @@ Experimental architecture designed to evaluate and outperform the baseline `leat
    - `hole_topology.py`: Interior cutout & contrast-validated topological through-hole detector.
 
 3. **Layer 1 — High-Recall Defect Proposals (`experiments/stages/layer1_propose/`)**
-   - `rfdetr_proposer.py`: Tiled low-threshold `RFDETRSegMedium` wrapper (`checkpoint_best_total.pth`).
+   - `rfdetr_proposer.py`: Tiled low-threshold `RFDETRSegMedium` wrapper (`checkpoint_best_total-2.pth`).
    - `grounding_dino.py`: Tiled `IDEA-Research/grounding-dino-tiny` zero-shot defect proposer.
    - `sam3_proposer.py`: Tiled `facebook/sam3` concept segmentation proposer.
    - `dinov2_anomaly.py`: `facebook/dinov2-small` patch-token anomaly detector supporting few-shot reference banks and zero-shot intra-hide self-similarity.

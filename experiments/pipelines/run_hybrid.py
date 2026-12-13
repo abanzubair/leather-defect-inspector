@@ -240,7 +240,7 @@ class HybridPipeline:
         l1_cfg = self.cfg.get("layer1_propose", {})
         tile_cfg = self.cfg.get("tiling", {})
         return RFDETRProposer(
-            checkpoint_path=l1_cfg.get("rfdetr_checkpoint", "checkpoint_best_total.pth"),
+            checkpoint_path=l1_cfg.get("rfdetr_checkpoint", "checkpoint_best_total-2.pth"),
             device=self.device,
             min_conf=float(l1_cfg.get("rfdetr_min_conf", 0.20)),
             tile_size=int(tile_cfg.get("tile_size", 768)),

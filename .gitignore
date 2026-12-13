@@ -22,6 +22,7 @@ experiments/eval/results/
 outputs/
 
 # Generated training datasets, pre-labels, runs & archives
+experiments/training/*
 experiments/training/prelabels_coco/
 experiments/training/tiled_dataset*/
 experiments/training/runs/

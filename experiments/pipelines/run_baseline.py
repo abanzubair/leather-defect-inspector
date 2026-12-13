@@ -44,7 +44,7 @@ class _StandaloneBaselineInspector:
     ) -> None:
         from rfdetr import RFDETRSegMedium
 
-        ckpt = Path(model_path) if model_path is not None else (_WORKSPACE_ROOT / "checkpoint_best_total.pth")
+        ckpt = Path(model_path) if model_path is not None else (_WORKSPACE_ROOT / "checkpoint_best_total-2.pth")
         if not ckpt.is_file():
             raise FileNotFoundError(f"RF-DETR checkpoint not found: {ckpt}")
 

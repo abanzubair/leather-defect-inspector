@@ -36,11 +36,11 @@ def _resolve_checkpoint_path(checkpoint_path: str | Path | None) -> Path:
             return ws_candidate.resolve()
         raise FileNotFoundError(f"RF-DETR checkpoint not found: {checkpoint_path}")
 
-    default_ckpt = _WORKSPACE_ROOT / "checkpoint_best_total.pth"
+    default_ckpt = _WORKSPACE_ROOT / "checkpoint_best_total-2.pth"
     if default_ckpt.is_file():
         return default_ckpt.resolve()
     raise FileNotFoundError(
-        "Default RF-DETR checkpoint 'checkpoint_best_total.pth' not found in workspace."
+        "Default RF-DETR checkpoint 'checkpoint_best_total-2.pth' not found in workspace."
     )
 
 

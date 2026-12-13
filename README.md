@@ -21,7 +21,7 @@ Multi-layer leather hide defect segmentation, DINOv2 anomaly detection, Monte Ca
 ## Prerequisites
 
 1. **Install dependencies** for your hardware following **[GPU_SETUP.md](GPU_SETUP.md)** (Intel Arc XPU, NVIDIA CUDA, Apple Silicon MPS, or CPU).
-2. **Place `checkpoint_best_total.pth`** (`136 MB`, excluded from git) in the repository root.
+2. **Place `checkpoint_best_total-2.pth`** (`137 MB`, excluded from git) in the repository root.
 3. *(Optional)* For `sam2_sam3` / `sam3_hybrid` presets, log in with a Hugging Face account that has access to `facebook/sam3`:
    ```bash
    .venv/bin/hf auth login

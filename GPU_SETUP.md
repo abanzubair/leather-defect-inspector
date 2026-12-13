@@ -127,7 +127,7 @@ Set `preferred: "cpu"` in `experiments/configs/default.yaml` (or leave it as-isâ
 
 ## 5. Model Weights & Gated Models Checklist
 
-- **`checkpoint_best_total.pth` (`136 MB`)**: Must be placed in the root of `Leather-Defect-Plotter/` (if cloning from GitHub, ensure Git LFS is installed or download the checkpoint separately).
+- **`checkpoint_best_total-2.pth` (`137 MB`)**: Must be placed in the root of `Leather-Defect-Plotter/` (if cloning from GitHub, ensure Git LFS is installed or download the checkpoint separately).
 - **Gated `facebook/sam3` model**: Presets `ungated`, `fast_anomaly`, `baseline`, and **Order Nesting** (`sam2` / `lab` hide modes) work without a Hugging Face token. If you use `sam2_sam3` or `sam3_hybrid`, log in with your own Hugging Face account that has access to `facebook/sam3`:
 
 ```bash
