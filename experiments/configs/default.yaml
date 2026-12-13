@@ -71,13 +71,20 @@ layer1_propose:
 
 layer2_refine:
   sam2_model_id: "facebook/sam2.1-hiera-tiny"
-  max_defect_hide_frac: 0.25
+  max_defect_hide_frac: 0.35
   large_ok_labels:
     - "color"
     - "stain"
     - "discoloration"
+    - "crazing"
+    - "wrinkle_crazing"
+    - "crack_cluster"
   cluster_iou_thresh: 0.35
   cluster_containment_thresh: 0.60
+  merge_crack_clusters: true
+  crack_cluster_gap_px: 48
+  crack_cluster_pad_px: 10
+  crack_cluster_min_members: 2
   single_source_min_conf: 0.45
   multi_source_min_conf: 0.25
   edge_stitch_margin_px: 20

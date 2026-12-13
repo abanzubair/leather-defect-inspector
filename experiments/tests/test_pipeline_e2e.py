@@ -603,6 +603,125 @@ class TestHybridPipelineE2E(unittest.TestCase):
         self.assertEqual(canonicalize_defect_label("peeling leather"), "peeling")
         self.assertEqual(canonicalize_defect_label("pinhole"), "hole")
         self.assertEqual(normalize_defect_label("ease_crack"), "crack")
+        self.assertEqual(normalize_defect_label("wrinkle_crazing"), "crazing")
+
+    def test_crazing_and_crack_cluster_marks_complete_area(self) -> None:
+        from experiments.stages.layer1_propose import is_large_defect_exempt
+        from experiments.stages.layer2_refine.sam2_refiner import Sam2DefectRefiner
+
+        self.assertTrue(is_large_defect_exempt("wrinkle_crazing"))
+        self.assertTrue(is_large_defect_exempt("crazing"))
+        self.assertFalse(is_large_defect_exempt("crack"))
+
+        h, w = 320, 320
+        rng = np.random.default_rng(19)
+        rgb = np.full((h, w, 3), (145, 145, 142), dtype=np.uint8)
+        rgb = np.clip(rgb.astype(np.int16) + rng.integers(-2, 3, size=(h, w, 3)), 0, 255).astype(
+            np.uint8
+        )
+        sil = np.ones((h, w), dtype=np.uint8)
+        hide = HideSegmentationResult(
+            hide_mask=sil,
+            silhouette_mask=sil,
+            hole_candidates_mask=np.zeros((h, w), dtype=np.uint8),
+            is_full_frame=True,
+            method="synthetic_full",
+        )
+
+        # Create a 22% crazing cluster region with distributed dark cracks inside it,
+        # plus two nearby SAM3 crack detections just outside the RF-DETR zone and one
+        # distant hole cutout that must remain separate.
+        crazing_zone = np.zeros((h, w), dtype=np.uint8)
+        crazing_zone[40:160, 120:300] = 1  # 120x180 = 21600 px (~21.1% of 320x320)
+        for y in range(50, 155, 18):
+            cv2.line(rgb, (130, y), (290, y + 6), (82, 82, 80), thickness=2)
+
+        crack_a = np.zeros((h, w), dtype=np.uint8)
+        cv2.line(crack_a, (95, 110), (95, 150), 1, thickness=4)  # 25px left of crazing_zone
+        cv2.line(rgb, (95, 110), (95, 150), (72, 72, 70), thickness=3)
+
+        crack_b = np.zeros((h, w), dtype=np.uint8)
+        cv2.line(crack_b, (150, 175), (210, 175), 1, thickness=4)  # 15px below crazing_zone
+        cv2.line(rgb, (150, 175), (210, 175), (72, 72, 70), thickness=3)
+
+        hole_mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.circle(hole_mask, (45, 260), 14, 1, thickness=-1)
+        rgb[hole_mask > 0] = (235, 235, 235)
+
+        p_zone = DefectProposal(
+            box_xyxy=(120.0, 40.0, 300.0, 160.0),
+            score=0.39,
+            label="wrinkle_crazing",
+            source="rfdetr",
+            mask=crazing_zone,
+        )
+        p_crack_a = DefectProposal(
+            box_xyxy=(93.0, 108.0, 98.0, 152.0),
+            score=0.49,
+            label="crack",
+            source="sam3",
+            mask=crack_a,
+            metadata={"sam2_refined": True},
+        )
+        p_crack_b = DefectProposal(
+            box_xyxy=(148.0, 173.0, 212.0, 178.0),
+            score=0.52,
+            label="crack",
+            source="sam3",
+            mask=crack_b,
+            metadata={"sam2_refined": True},
+        )
+        p_hole = DefectProposal(
+            box_xyxy=(31.0, 246.0, 59.0, 274.0),
+            score=0.88,
+            label="hole",
+            source="topology_hole",
+            mask=hole_mask,
+        )
+
+        # Sam2DefectRefiner must preserve large regional crazing masks directly without
+        # triggering SAM2 model inference or collapsing to a 10% cap.
+        refiner = Sam2DefectRefiner(device="cpu")
+        refined_zone_only = refiner.refine(rgb, [p_zone], hide)
+        self.assertEqual(len(refined_zone_only), 1)
+        self.assertGreaterEqual(int(np.count_nonzero(refined_zone_only[0].mask)), 21000)
+
+        amap = np.zeros((h, w), dtype=np.float32)
+        amap[hole_mask > 0] = 0.85
+        defects = fuse_and_filter(
+            rgb,
+            [p_zone, p_crack_a, p_crack_b, p_hole],
+            hide,
+            anomaly_map=amap,
+        )
+
+        labels = sorted(d.label for d in defects)
+        self.assertEqual(labels, ["crazing", "hole"])
+        crazing_def = next(d for d in defects if d.label == "crazing")
+        self.assertTrue(crazing_def.metadata.get("is_cluster_area"))
+        self.assertGreaterEqual(crazing_def.area_px, 21600)
+        # Complete area mask must enclose both adjacent crack_a (x=95) and crack_b (y=175).
+        self.assertGreater(int(crazing_def.mask[130, 95]), 0)
+        self.assertGreater(int(crazing_def.mask[175, 180]), 0)
+        self.assertGreaterEqual(len(crazing_def.waypoints_px), 4)
+
+        # Weak unconfirmed single-source SAM3 cracks on clean uniform leather must stay rejected.
+        clean_rgb = np.full((h, w, 3), (145, 145, 142), dtype=np.uint8)
+        weak_a = DefectProposal(
+            box_xyxy=(93.0, 108.0, 98.0, 152.0),
+            score=0.31,
+            label="crack",
+            source="sam3",
+            mask=crack_a,
+        )
+        weak_b = DefectProposal(
+            box_xyxy=(110.0, 108.0, 115.0, 152.0),
+            score=0.33,
+            label="crack",
+            source="sam3",
+            mask=np.roll(crack_a, 17, axis=1),
+        )
+        self.assertEqual(fuse_and_filter(clean_rgb, [weak_a, weak_b], hide, anomaly_map=amap), [])
 
 
 if __name__ == "__main__":

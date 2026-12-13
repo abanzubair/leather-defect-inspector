@@ -304,9 +304,12 @@ class HybridPipeline:
         return Sam2DefectRefiner(
             model_id=str(l2_cfg.get("sam2_model_id", "facebook/sam2.1-hiera-tiny")),
             device=self.device,
-            max_defect_hide_frac=float(l2_cfg.get("max_defect_hide_frac", 0.25)),
+            max_defect_hide_frac=float(l2_cfg.get("max_defect_hide_frac", 0.35)),
             large_ok_labels=tuple(
-                l2_cfg.get("large_ok_labels", ("color", "stain", "discoloration"))
+                l2_cfg.get(
+                    "large_ok_labels",
+                    ("color", "stain", "discoloration", "crazing", "wrinkle_crazing", "crack_cluster"),
+                )
             ),
         )
 

@@ -22,7 +22,8 @@ _CANONICAL_RULES: list[tuple[str, tuple[str, ...]]] = [
     ("hole", ("hole", "puncture", "poke", "through_hole", "perforation")),
     ("cut", ("cut", "tear", "slash", "slit", "rip")),
     ("scratch", ("scratch", "scuff", "scrape", "abrasion")),
-    ("crack", ("crack", "crazing")),
+    ("crazing", ("wrinkle_crazing", "crazing", "crack_cluster")),
+    ("crack", ("crack",)),
     ("peeling", ("peeling", "flaking", "delamination")),
     ("glue", ("glue", "adhesive", "residue")),
     ("color", ("color", "stain", "discoloration", "spot", "bleach", "dye")),
@@ -37,6 +38,8 @@ _SOURCE_CLASS_WEIGHT: dict[str, dict[str, float]] = {
         "hole": 1.85,
         "cut": 1.75,
         "scratch": 1.75,
+        "crazing": 1.65,
+        "crack": 1.65,
         "glue": 1.65,
         "color": 1.65,
         "fold": 1.55,
@@ -45,12 +48,16 @@ _SOURCE_CLASS_WEIGHT: dict[str, dict[str, float]] = {
         "hole": 1.35,
         "cut": 1.35,
         "scratch": 1.40,
+        "crazing": 1.30,
+        "crack": 1.35,
         "glue": 1.25,
         "color": 1.25,
         "fold": 1.15,
     },
     "rfdetr": {
         "color": 1.25,
+        "crazing": 1.45,
+        "crack": 1.20,
         "cut": 1.15,
         "hole": 1.05,  # mapped from 'poke'
         "glue": 0.85,  # frequently over-predicted on holes/cuts
@@ -156,6 +163,13 @@ def _should_cluster(
         if area_ratio >= 0.12 or mask_contain >= 0.35:
             return True
 
+    # Allow regional crazing zones to absorb contained crack/scratch/anomaly detections.
+    if (a.norm_label == "crazing" and a.area_px >= 1500 and b.norm_label in {"crack", "crazing", "scratch", "surface_anomaly"}) or (
+        b.norm_label == "crazing" and b.area_px >= 1500 and a.norm_label in {"crack", "crazing", "scratch", "surface_anomaly"}
+    ):
+        if box_contain >= 0.55 and mask_contain >= 0.15:
+            return True
+
     # Attach adjacent DINOv2 anomaly blobs (e.g. slit tip peaks) to localized semantic detections.
     if (
         (a.proposal.source == "dinov2_anomaly") != (b.proposal.source == "dinov2_anomaly")
@@ -187,14 +201,25 @@ def _components_have_disjoint_anchors(
     anchors_b = [items[idx] for idx in comp_b if _is_crisp_anchor(items[idx])]
     if not anchors_a or not anchors_b:
         return False
+    has_crazing_zone = any(
+        items[idx].norm_label == "crazing" and items[idx].area_px >= 1500
+        for idx in (*comp_a, *comp_b)
+    )
     for a in anchors_a:
         for b in anchors_b:
             both_holes = (
                 a.proposal.source == "topology_hole"
                 and b.proposal.source == "topology_hole"
             )
-            if both_holes or (
-                bool(a.proposal.metadata.get("sam2_refined"))
+            if both_holes:
+                if (
+                    compute_mask_iou(a.mask, b.mask) < 0.20
+                    and compute_box_iou(a.box_xyxy, b.box_xyxy) < 0.20
+                ):
+                    return True
+            elif (
+                not has_crazing_zone
+                and bool(a.proposal.metadata.get("sam2_refined"))
                 and bool(b.proposal.metadata.get("sam2_refined"))
             ):
                 if (
@@ -302,6 +327,283 @@ def _cluster_proposals(
     return list(groups.values())
 
 
+def _cluster_union_box_and_mask(
+    cluster: list[_PreparedProposal],
+) -> tuple[tuple[float, float, float, float], np.ndarray]:
+    """Return combined bounding box and binary union mask for a proposal cluster."""
+    mask = (cluster[0].mask > 0).copy()
+    x1, y1, x2, y2 = cluster[0].box_xyxy
+    for item in cluster[1:]:
+        mask |= (item.mask > 0)
+        bx1, by1, bx2, by2 = item.box_xyxy
+        x1 = min(x1, bx1)
+        y1 = min(y1, by1)
+        x2 = max(x2, bx2)
+        y2 = max(y2, by2)
+    return (x1, y1, x2, y2), mask.astype(np.uint8)
+
+
+def _masks_within_gap(
+    box_a: tuple[float, float, float, float],
+    mask_a: np.ndarray,
+    box_b: tuple[float, float, float, float],
+    mask_b: np.ndarray,
+    gap_px: int,
+) -> bool:
+    """Return True if two binary masks lie within ``gap_px`` Euclidean pixels."""
+    if (
+        box_a[0] - gap_px > box_b[2]
+        or box_b[0] - gap_px > box_a[2]
+        or box_a[1] - gap_px > box_b[3]
+        or box_b[1] - gap_px > box_a[3]
+    ):
+        return False
+
+    h, w = mask_a.shape[:2]
+    rx1 = max(0, int(np.floor(min(box_a[0], box_b[0]) - gap_px - 2)))
+    ry1 = max(0, int(np.floor(min(box_a[1], box_b[1]) - gap_px - 2)))
+    rx2 = min(w, int(np.ceil(max(box_a[2], box_b[2]) + gap_px + 2)))
+    ry2 = min(h, int(np.ceil(max(box_a[3], box_b[3]) + gap_px + 2)))
+    if rx2 <= rx1 or ry2 <= ry1:
+        return False
+
+    roi_a = mask_a[ry1:ry2, rx1:rx2]
+    roi_b = mask_b[ry1:ry2, rx1:rx2]
+    if np.any((roi_a > 0) & (roi_b > 0)):
+        return True
+
+    inv_a = (roi_a == 0).astype(np.uint8)
+    dist = cv2.distanceTransform(inv_a, cv2.DIST_L2, 3)
+    b_vals = dist[roi_b > 0]
+    return bool(b_vals.size > 0 and float(b_vals.min()) <= float(gap_px))
+
+
+def _merge_spatial_defect_clusters(
+    clusters: list[list[_PreparedProposal]],
+    *,
+    gap_px: int,
+    min_members: int = 2,
+) -> tuple[list[list[_PreparedProposal]], set[int]]:
+    """Merge nearby crack/crazing (and adjacent scratch) clusters into complete defect clusters.
+
+    Returns ``(merged_clusters, spatial_cluster_indices)`` where ``spatial_cluster_indices``
+    marks indices of clusters formed by spatial bridging or explicit ``crazing`` zones.
+    """
+    if len(clusters) <= 1 or gap_px <= 0:
+        spatial = {
+            idx
+            for idx, cl in enumerate(clusters)
+            if any(it.norm_label == "crazing" for it in cl)
+        }
+        return clusters, spatial
+
+    forbidden_labels = {"hole", "color", "glue", "cut", "fold"}
+    n = len(clusters)
+    roles: list[str] = []
+    boxes: list[tuple[float, float, float, float]] = []
+    masks: list[np.ndarray] = []
+
+    for cl in clusters:
+        lbls = {it.norm_label for it in cl if it.norm_label != "surface_anomaly"}
+        if lbls & forbidden_labels:
+            roles.append("forbidden")
+        elif "crazing" in lbls:
+            roles.append("crazing")
+        elif "crack" in lbls:
+            roles.append("crack")
+        elif "scratch" in lbls:
+            roles.append("scratch")
+        else:
+            roles.append("other")
+        box, mask = _cluster_union_box_and_mask(cl)
+        boxes.append(box)
+        masks.append(mask)
+
+    seed_idxs = [i for i, r in enumerate(roles) if r in {"crazing", "crack"}]
+    if not seed_idxs:
+        return clusters, set()
+
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(x: int, y: int) -> None:
+        rx, ry = find(x), find(y)
+        if rx != ry:
+            parent[ry] = rx
+
+    # Step 1: Bridge nearby crazing and crack clusters within gap_px.
+    for pos_i in range(len(seed_idxs)):
+        i = seed_idxs[pos_i]
+        for pos_j in range(pos_i + 1, len(seed_idxs)):
+            j = seed_idxs[pos_j]
+            if _masks_within_gap(boxes[i], masks[i], boxes[j], masks[j], gap_px):
+                union(i, j)
+
+    # Identify active multi-member or crazing-anchored groups before attaching adjacent scratches.
+    comp_counts: dict[int, int] = {}
+    comp_has_crazing: dict[int, bool] = {}
+    for i in seed_idxs:
+        r = find(i)
+        comp_counts[r] = comp_counts.get(r, 0) + 1
+        if roles[i] == "crazing":
+            comp_has_crazing[r] = True
+
+    active_seeds = [
+        i
+        for i in seed_idxs
+        if comp_has_crazing.get(find(i), False) or comp_counts.get(find(i), 0) >= min_members
+    ]
+
+    # Step 2: Attach nearby scratch-only detections (e.g. inside/bordering a crack cluster)
+    # without ever bridging standalone scratches to each other.
+    scratch_gap = max(12, int(round(0.65 * gap_px)))
+    scratch_idxs = [i for i, r in enumerate(roles) if r == "scratch"]
+    for s_idx in scratch_idxs:
+        best_seed = -1
+        for a_idx in active_seeds:
+            if _masks_within_gap(boxes[s_idx], masks[s_idx], boxes[a_idx], masks[a_idx], scratch_gap):
+                best_seed = a_idx
+                break
+        if best_seed >= 0:
+            union(best_seed, s_idx)
+
+    grouped_indices: dict[int, list[int]] = {}
+    for i in range(n):
+        grouped_indices.setdefault(find(i), []).append(i)
+
+    merged_clusters: list[list[_PreparedProposal]] = []
+    spatial_indices: set[int] = set()
+    for idxs in grouped_indices.values():
+        combined: list[_PreparedProposal] = []
+        for idx in idxs:
+            combined.extend(clusters[idx])
+        out_idx = len(merged_clusters)
+        merged_clusters.append(combined)
+        has_crazing = any(it.norm_label == "crazing" for it in combined)
+        if len(idxs) >= min_members or has_crazing:
+            spatial_indices.add(out_idx)
+
+    return merged_clusters, spatial_indices
+
+
+def _fill_external_holes(binary_u8: np.ndarray) -> np.ndarray:
+    """Fill interior holes in a uint8 (0/1) mask."""
+    out = (binary_u8 > 0).astype(np.uint8)
+    cnts, _ = cv2.findContours(out, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    if cnts:
+        cv2.drawContours(out, cnts, -1, 1, thickness=-1)
+    return out
+
+
+def _connect_mask_components(mask_u8: np.ndarray, bridge_thickness: int) -> np.ndarray:
+    """Connect disconnected components of ``mask_u8`` via shortest boundary MST corridors."""
+    out = (mask_u8 > 0).astype(np.uint8)
+    num_lbl, labels, _, _ = cv2.connectedComponentsWithStats(out, connectivity=8)
+    if num_lbl <= 2:
+        return out
+
+    comp_pts: dict[int, np.ndarray] = {}
+    for lbl in range(1, num_lbl):
+        comp_bin = (labels == lbl).astype(np.uint8)
+        cnts, _ = cv2.findContours(comp_bin, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        if not cnts:
+            ys, xs = np.nonzero(comp_bin)
+            pts = np.stack([xs, ys], axis=1)
+        else:
+            pts = np.vstack([c.reshape(-1, 2) for c in cnts])
+        # Subsample dense contours for O(1) distance queries.
+        if len(pts) > 120:
+            step = max(1, len(pts) // 120)
+            pts = pts[::step]
+        comp_pts[lbl] = pts.astype(np.float32)
+
+    connected = {1}
+    remaining = set(range(2, num_lbl))
+    thick = max(3, int(bridge_thickness))
+    while remaining:
+        best_dist = float("inf")
+        best_pair: tuple[tuple[int, int], tuple[int, int]] | None = None
+        best_target = -1
+        for c_id in connected:
+            pts_c = comp_pts[c_id]
+            for r_id in remaining:
+                pts_r = comp_pts[r_id]
+                diff = pts_c[:, None, :] - pts_r[None, :, :]
+                d2 = np.sum(diff * diff, axis=-1)
+                flat_idx = int(np.argmin(d2))
+                min_d2 = float(d2.reshape(-1)[flat_idx])
+                if min_d2 < best_dist:
+                    best_dist = min_d2
+                    ic, ir = divmod(flat_idx, pts_r.shape[0])
+                    best_pair = (
+                        (int(pts_c[ic, 0]), int(pts_c[ic, 1])),
+                        (int(pts_r[ir, 0]), int(pts_r[ir, 1])),
+                    )
+                    best_target = r_id
+        if best_pair is None or best_target < 0:
+            break
+        cv2.line(out, best_pair[0], best_pair[1], 1, thickness=thick)
+        connected.add(best_target)
+        remaining.remove(best_target)
+
+    return _fill_external_holes(out)
+
+
+def _build_cluster_area_mask(
+    cluster: list[_PreparedProposal],
+    silhouette_bool: np.ndarray,
+    *,
+    gap_px: int,
+    pad_px: int,
+) -> np.ndarray:
+    """Build a single connected area mask enclosing all defects in a crack/crazing cluster."""
+    h, w = silhouette_bool.shape[:2]
+    sil_u8 = silhouette_bool.astype(np.uint8)
+    preferred = [
+        item
+        for item in cluster
+        if item.proposal.mask is not None and item.proposal.source != "grounding_dino"
+    ]
+    source_items = preferred if preferred else cluster
+
+    union_mask = np.zeros((h, w), dtype=np.uint8)
+    for item in source_items:
+        union_mask |= (item.mask > 0).astype(np.uint8)
+    union_mask &= sil_u8
+    if not np.any(union_mask):
+        return union_mask
+
+    ys, xs = np.nonzero(union_mask)
+    bridge_r = max(pad_px + 2, int(round(gap_px * 0.55)))
+    margin = bridge_r + pad_px + 8
+    ry1 = max(0, int(ys.min()) - margin)
+    ry2 = min(h, int(ys.max()) + 1 + margin)
+    rx1 = max(0, int(xs.min()) - margin)
+    rx2 = min(w, int(xs.max()) + 1 + margin)
+
+    roi = union_mask[ry1:ry2, rx1:rx2]
+    k_pad = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * pad_px + 1, 2 * pad_px + 1))
+    base = cv2.dilate(roi, k_pad)
+
+    k_bridge = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * bridge_r + 1, 2 * bridge_r + 1))
+    closed = _fill_external_holes(cv2.dilate(roi, k_bridge))
+    erode_r = max(1, bridge_r - pad_px)
+    k_erode = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erode_r + 1, 2 * erode_r + 1))
+    envelope = ((cv2.erode(closed, k_erode) > 0) | (base > 0)).astype(np.uint8)
+    envelope = _fill_external_holes(envelope)
+    envelope = _connect_mask_components(envelope, bridge_thickness=max(4, 2 * pad_px))
+
+    out = np.zeros((h, w), dtype=np.uint8)
+    out[ry1:ry2, rx1:rx2] = envelope
+    out &= sil_u8
+    return out
+
+
 def _shape_metrics(mask: np.ndarray) -> dict[str, float]:
     """Compute elongation, solidity, and circularity from the primary contour."""
     binary = (mask > 0).astype(np.uint8)
@@ -378,6 +680,8 @@ def _arbitrate_label(
     cluster: list[_PreparedProposal],
     shape_hint: dict[str, float],
     stats_hint: dict[str, float] | None = None,
+    *,
+    is_spatial_cluster: bool = False,
 ) -> tuple[str, float, dict[str, float]]:
     """Arbitrate the canonical label and fused confidence across cluster proposals."""
     sources = {item.proposal.source for item in cluster}
@@ -498,6 +802,18 @@ def _arbitrate_label(
     ):
         best_label = "cut"
 
+    has_crazing_zone = any(
+        item.norm_label == "crazing" and item.area_px >= 1500
+        for item in cluster
+    )
+    crack_crazing_count = sum(
+        1 for item in cluster if item.norm_label in {"crack", "crazing"}
+    )
+    if best_label in {"crack", "scratch", "surface_anomaly", "fold"} and (
+        has_crazing_zone or (is_spatial_cluster and crack_crazing_count >= 3)
+    ):
+        best_label = "crazing"
+
     # Calibrated fused confidence: noisy-OR across distinct sources + agreement bonus.
     per_source_max: dict[str, float] = {}
     for item in cluster:
@@ -548,6 +864,8 @@ def _compute_local_contrast_stats(
             "L_std": 0.0,
             "chroma_med": 0.0,
             "cy_norm": 0.0,
+            "interior_grad_mean_ratio": 0.0,
+            "interior_grad_p90_ratio": 0.0,
         }
 
     # Restrict work to a tight bounding ROI around the defect for fast local stats.
@@ -620,6 +938,13 @@ def _compute_local_contrast_stats(
     edge_mean = float(np.mean(grad_roi[boundary])) if np.any(boundary) else 0.0
     ring_grad = float(np.median(grad_roi[ring])) if np.any(ring) else 1.0
     edge_ratio = edge_mean / max(ring_grad, 1.5)
+    in_grad = grad_roi[m_px]
+    interior_grad_mean_ratio = (
+        float(np.mean(in_grad)) / max(ring_grad, 1.5) if in_grad.size else 0.0
+    )
+    interior_grad_p90_ratio = (
+        float(np.percentile(in_grad, 90)) / max(ring_grad, 1.5) if in_grad.size else 0.0
+    )
 
     anom_peak = 0.0
     anom_mean = 0.0
@@ -653,6 +978,8 @@ def _compute_local_contrast_stats(
         "L_std": L_std,
         "chroma_med": chroma_med,
         "cy_norm": cy_norm,
+        "interior_grad_mean_ratio": interior_grad_mean_ratio,
+        "interior_grad_p90_ratio": interior_grad_p90_ratio,
     }
 
 
@@ -705,12 +1032,18 @@ def _passes_false_positive_gate(
     has_anomaly_map: bool,
     cfg: dict[str, Any],
     image_area: int | None = None,
+    is_spatial_cluster: bool = False,
 ) -> tuple[bool, str]:
     """Validate defect evidence against local contrast, anomaly lift, hardware, and edge rules."""
     single_min = float(cfg.get("single_source_min_conf", 0.45))
     multi_min = float(cfg.get("multi_source_min_conf", 0.25))
     edge_margin_px = float(cfg.get("edge_stitch_margin_px", 20.0))
     hide_frac = area_px / max(1, hide_area)
+    has_crazing_texture = (
+        stats.get("interior_grad_mean_ratio", 0.0) >= 1.40
+        and stats.get("interior_grad_p90_ratio", 0.0) >= 2.75
+    )
+    is_crazing_cluster = (label == "crazing") or bool(is_spatial_cluster)
 
     # Reject bottom-edge phone watermarks on non-flat product photos.
     if (
@@ -741,7 +1074,10 @@ def _passes_false_positive_gate(
             and stats["z_contrast"] >= 2.0
             and stats["edge_ratio"] >= 1.50
         )
-        if not (has_dense_anom or has_strong_visual):
+        has_crazing_support = is_crazing_cluster and (
+            has_crazing_texture or len(sources) >= 2
+        )
+        if not (has_dense_anom or has_strong_visual or has_crazing_support):
             return False, "bloated_low_density_region"
 
     # Reject near-edge stitching lines & unconfirmed edge shadows on 3D products/panels.
@@ -771,6 +1107,7 @@ def _passes_false_positive_gate(
         and stats["edge_ratio"] < 1.25
         and stats["anom_peak"] < 0.55
         and fused_conf < 0.65
+        and not (is_crazing_cluster and has_crazing_texture)
     ):
         return False, "low_contrast_gradient"
 
@@ -788,13 +1125,19 @@ def _passes_false_positive_gate(
             return True, "multi_source_topology_hole"
         # Require at least minimal visual or anomaly confirmation so two weak false
         # boxes on clean leather don't reinforce each other.
-        if has_anomaly_map and stats["anom_peak"] < 0.18 and stats["edge_ratio"] < 1.35:
+        if (
+            has_anomaly_map
+            and stats["anom_peak"] < 0.18
+            and stats["edge_ratio"] < 1.35
+            and not (is_crazing_cluster and has_crazing_texture)
+        ):
             return False, "multi_source_unconfirmed_noise"
         has_visual = (
             stats["delta_E"] >= 4.5
             or stats["z_contrast"] >= 1.25
             or stats["edge_ratio"] >= 1.35
             or (has_anomaly_map and stats["anom_peak"] >= 0.42)
+            or (is_crazing_cluster and has_crazing_texture)
         )
         if not has_visual and fused_conf < 0.55:
             return False, "multi_source_no_visual_evidence"
@@ -821,11 +1164,15 @@ def _passes_false_positive_gate(
             return False, "sam3_low_conf"
         if stats["delta_E"] >= 5.5 or stats["z_contrast"] >= 1.35 or stats["anom_peak"] >= 0.45:
             return True, "single_sam3_verified"
+        if is_crazing_cluster and has_crazing_texture:
+            return True, "single_sam3_crazing_texture"
         if best_raw >= 0.65:
             return True, "single_sam3_high_conf"
         return False, "sam3_low_contrast"
 
     if only_src == "rfdetr":
+        if label == "crazing" and best_raw >= 0.35 and has_crazing_texture:
+            return True, "single_rfdetr_crazing_texture"
         req = max(0.50, single_min)
         if best_raw < req:
             return False, "rfdetr_low_conf"
@@ -1076,11 +1423,23 @@ def fuse_and_filter(
         or (hide.metadata or {}).get("closeup_rescue_triggered")
         or sil_frac >= 0.85
     )
-    max_defect_hide_frac = min(float(cfg.get("max_defect_hide_frac", 0.25)), 0.10)
-    large_ok_labels = tuple(cfg.get("large_ok_labels", ("color", "stain", "discoloration")))
+    max_defect_hide_frac = min(float(cfg.get("max_defect_hide_frac", 0.35)), 0.10)
+    max_exempt_hide_frac = min(float(cfg.get("max_defect_hide_frac", 0.35)), 0.40)
+    large_ok_labels = tuple(
+        cfg.get(
+            "large_ok_labels",
+            ("color", "stain", "discoloration", "crazing", "wrinkle_crazing", "crack_cluster"),
+        )
+    )
     min_area_px = int(cfg.get("min_defect_area_px", 20))
     cluster_iou = float(cfg.get("cluster_iou_thresh", 0.35))
     cluster_contain = float(cfg.get("cluster_containment_thresh", 0.60))
+    merge_crack_clusters = bool(cfg.get("merge_crack_clusters", True))
+    cfg_gap_px = int(cfg.get("crack_cluster_gap_px", 48))
+    cfg_pad_px = int(cfg.get("crack_cluster_pad_px", 10))
+    cluster_min_members = int(cfg.get("crack_cluster_min_members", 2))
+    eff_gap_px = max(24, min(max(cfg_gap_px, 24), max(cfg_gap_px, int(round(0.075 * min(h, w))))))
+    eff_pad_px = max(6, min(max(cfg_pad_px, 6), int(round(0.016 * min(h, w)))))
     waypoint_epsilon_px = float(cfg.get("waypoint_epsilon_px", 3.0))
 
     prepared: list[_PreparedProposal] = []
@@ -1091,7 +1450,15 @@ def fuse_and_filter(
         if area < min_area_px:
             continue
         is_exempt = _is_large_exempt(norm_lbl, large_ok_labels)
-        eff_max_frac = 0.25 if (is_exempt and is_flat_hide) else (0.12 if is_exempt else (0.05 if norm_lbl == "hole" else max_defect_hide_frac))
+        is_crazing = norm_lbl == "crazing"
+        if is_crazing:
+            eff_max_frac = max_exempt_hide_frac if is_flat_hide else 0.15
+        elif is_exempt:
+            eff_max_frac = 0.25 if is_flat_hide else 0.12
+        elif norm_lbl == "hole":
+            eff_max_frac = 0.05
+        else:
+            eff_max_frac = max_defect_hide_frac
         if (area / hide_area) > eff_max_frac:
             continue
         prepared.append(
@@ -1108,6 +1475,13 @@ def fuse_and_filter(
         return []
 
     clusters = _cluster_proposals(prepared, cluster_iou, cluster_contain)
+    spatial_cluster_indices: set[int] = set()
+    if merge_crack_clusters:
+        clusters, spatial_cluster_indices = _merge_spatial_defect_clusters(
+            clusters,
+            gap_px=eff_gap_px,
+            min_members=cluster_min_members,
+        )
 
     # Precompute image-wide true CIE Lab, gradient magnitude, and hide edge distance map once.
     lab_image = cv2.cvtColor(image_rgb.astype(np.float32) / 255.0, cv2.COLOR_RGB2Lab)
@@ -1129,17 +1503,26 @@ def fuse_and_filter(
         amap_norm = amap_arr
 
     accepted: list[RefinedDefect] = []
-    for cluster in clusters:
+    for c_idx, cluster in enumerate(clusters):
         sources = sorted({item.proposal.source for item in cluster})
-        # Preliminary shape estimate from highest-priority mask.
-        prelim_mask = _select_cluster_mask(
-            cluster,
-            chosen_label=cluster[0].norm_label,
-            silhouette_bool=silhouette_bool,
-            hide_area=hide_area,
-            max_defect_hide_frac=max_defect_hide_frac,
-            large_ok_labels=large_ok_labels,
-        )
+        is_spatial = c_idx in spatial_cluster_indices
+        # Preliminary shape estimate from highest-priority mask (or cluster area mask).
+        if is_spatial:
+            prelim_mask = _build_cluster_area_mask(
+                cluster,
+                silhouette_bool=silhouette_bool,
+                gap_px=eff_gap_px,
+                pad_px=eff_pad_px,
+            )
+        else:
+            prelim_mask = _select_cluster_mask(
+                cluster,
+                chosen_label=cluster[0].norm_label,
+                silhouette_bool=silhouette_bool,
+                hide_area=hide_area,
+                max_defect_hide_frac=max_defect_hide_frac,
+                large_ok_labels=large_ok_labels,
+            )
         shape = _shape_metrics(prelim_mask)
         prelim_stats = _compute_local_contrast_stats(
             lab_image=lab_image,
@@ -1150,16 +1533,29 @@ def fuse_and_filter(
             anomaly_map=amap_norm,
         )
         chosen_label, fused_conf, vote_breakdown = _arbitrate_label(
-            cluster, shape, stats_hint=prelim_stats
+            cluster, shape, stats_hint=prelim_stats, is_spatial_cluster=is_spatial
         )
-        final_mask = _select_cluster_mask(
-            cluster,
-            chosen_label=chosen_label,
-            silhouette_bool=silhouette_bool,
-            hide_area=hide_area,
-            max_defect_hide_frac=max_defect_hide_frac,
-            large_ok_labels=large_ok_labels,
-        )
+        use_cluster_area = is_spatial or (chosen_label == "crazing")
+        if use_cluster_area:
+            final_mask = (
+                prelim_mask
+                if is_spatial
+                else _build_cluster_area_mask(
+                    cluster,
+                    silhouette_bool=silhouette_bool,
+                    gap_px=eff_gap_px,
+                    pad_px=eff_pad_px,
+                )
+            )
+        else:
+            final_mask = _select_cluster_mask(
+                cluster,
+                chosen_label=chosen_label,
+                silhouette_bool=silhouette_bool,
+                hide_area=hide_area,
+                max_defect_hide_frac=max_defect_hide_frac,
+                large_ok_labels=large_ok_labels,
+            )
         if np.array_equal(final_mask, prelim_mask):
             stats = prelim_stats
         else:
@@ -1192,6 +1588,7 @@ def fuse_and_filter(
             has_anomaly_map=(amap_norm is not None),
             cfg=cfg,
             image_area=h * w,
+            is_spatial_cluster=use_cluster_area,
         )
         if not passed:
             continue
@@ -1209,6 +1606,8 @@ def fuse_and_filter(
                 waypoints_px=waypoints_px,
                 metadata={
                     "gate_reason": gate_reason,
+                    "is_cluster_area": bool(use_cluster_area),
+                    "cluster_member_count": len(cluster),
                     "vote_breakdown": {k: round(float(v), 4) for k, v in vote_breakdown.items()},
                     "raw_labels": sorted({item.proposal.label for item in cluster}),
                     "contrast": {k: round(float(v), 3) for k, v in stats.items()},

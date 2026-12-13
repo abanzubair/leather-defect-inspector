@@ -36,12 +36,15 @@ class Sam2DefectRefiner:
         self.max_defect_hide_frac = float(
             max_defect_hide_frac
             if max_defect_hide_frac is not None
-            else cfg.get("max_defect_hide_frac", 0.25)
+            else cfg.get("max_defect_hide_frac", 0.35)
         )
         self.large_ok_labels = tuple(
             large_ok_labels
             if large_ok_labels is not None
-            else cfg.get("large_ok_labels", ("color", "stain", "discoloration"))
+            else cfg.get(
+                "large_ok_labels",
+                ("color", "stain", "discoloration", "crazing", "wrinkle_crazing", "crack_cluster"),
+            )
         )
         self.min_inside_frac = float(min_inside_frac)
         self.min_mask_area_px = int(min_mask_area_px)
@@ -105,8 +108,10 @@ class Sam2DefectRefiner:
         elif not allow_large:
             non_exempt_cap = 0.10 if is_full_frame else 0.06
             max_frac = min(self.max_defect_hide_frac, non_exempt_cap)
+        elif "crazing" in norm_lbl or "cluster" in norm_lbl:
+            max_frac = self.max_defect_hide_frac if is_full_frame else min(self.max_defect_hide_frac, 0.25)
         else:
-            max_frac = self.max_defect_hide_frac
+            max_frac = min(self.max_defect_hide_frac, 0.25) if is_full_frame else min(self.max_defect_hide_frac, 0.12)
 
         if hide_frac > max_frac:
             return None, 0.0
@@ -124,6 +129,14 @@ class Sam2DefectRefiner:
             float(xs.max() + 1),
             float(ys.max() + 1),
         )
+
+    @staticmethod
+    def _is_zone_mask_proposal(prop: DefectProposal) -> bool:
+        """Return True for regional cluster/crazing masks that SAM2 box prompting would shrink."""
+        if prop.mask is None:
+            return False
+        norm = str(prop.label or "").strip().lower()
+        return ("crazing" in norm) or ("cluster" in norm)
 
     def refine(
         self,
@@ -144,7 +157,10 @@ class Sam2DefectRefiner:
         needs_sam2 = [
             p
             for p in proposals
-            if not (p.source == "topology_hole" and p.mask is not None)
+            if not (
+                (p.source == "topology_hole" or self._is_zone_mask_proposal(p))
+                and p.mask is not None
+            )
         ]
 
         image_embeddings: Any = None
@@ -162,8 +178,8 @@ class Sam2DefectRefiner:
             allow_large = self._is_large_exempt(prop.label)
 
             is_full = bool(hide.is_full_frame)
-            # Topological hole masks are exact geometric cutouts; preserve them directly.
-            if prop.source == "topology_hole" and prop.mask is not None:
+            # Topological hole masks and regional crazing/cluster masks are preserved directly.
+            if (prop.source == "topology_hole" or self._is_zone_mask_proposal(prop)) and prop.mask is not None:
                 valid_mask, inside_frac = self._validate_candidate_mask(
                     prop.mask, silhouette_bool, hide_area, allow_large, prop.label, is_full_frame=is_full
                 )

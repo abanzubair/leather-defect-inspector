@@ -17,6 +17,8 @@ _LABEL_COLORS_RGB: dict[str, tuple[int, int, int]] = {
     "hole": (255, 0, 255),
     "cut": (255, 45, 45),
     "scratch": (255, 165, 0),
+    "crack": (255, 60, 60),
+    "crazing": (255, 110, 40),
     "color": (255, 225, 0),
     "glue": (0, 220, 255),
     "fold": (110, 255, 110),

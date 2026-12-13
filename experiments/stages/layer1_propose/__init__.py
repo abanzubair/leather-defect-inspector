@@ -20,7 +20,16 @@ _CANONICAL_LABEL_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("fold", ("fold", "wrinkle", "crease", "rumple")),
 )
 
-LARGE_EXEMPT_LABELS: frozenset[str] = frozenset({"color", "stain", "discoloration"})
+LARGE_EXEMPT_LABELS: frozenset[str] = frozenset(
+    {
+        "color",
+        "stain",
+        "discoloration",
+        "crazing",
+        "wrinkle_crazing",
+        "crack_cluster",
+    }
+)
 
 
 def canonicalize_defect_label(raw_label: str, *, preserve_rfdetr: bool = False) -> str:
