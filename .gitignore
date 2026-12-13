@@ -49,3 +49,7 @@ experiments/gui/calibration_profile/
 Thumbs.db
 .vscode/
 .idea/
+
+# Local video recordings
+Video/
+videos/

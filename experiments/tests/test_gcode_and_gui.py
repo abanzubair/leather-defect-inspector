@@ -180,6 +180,17 @@ class TestStopInspectPlotterGuiApi(unittest.TestCase):
             r_home = client.get("/")
             self.assertEqual(r_home.status_code, 200)
             self.assertIn("Leather Defect Plotter", r_home.text)
+            self.assertIn('id="ui-mode-simple"', r_home.text)
+            self.assertIn('id="ui-mode-advanced"', r_home.text)
+            self.assertIn('data-ui-mode="simple"', r_home.text)
+
+            r_css = client.get("/static/styles.css")
+            self.assertEqual(r_css.status_code, 200)
+            self.assertIn('body[data-ui-mode="simple"]', r_css.text)
+
+            r_js = client.get("/static/app.js")
+            self.assertEqual(r_js.status_code, 200)
+            self.assertIn("setUiMode", r_js.text)
 
             r_health = client.get("/api/health")
             self.assertEqual(r_health.status_code, 200)

@@ -5,20 +5,27 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <meta name="color-scheme" content="light">
   <title>Leather Defect Plotter</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3">
+  <link rel="stylesheet" href="/static/styles.css?v=6">
 </head>
-<body>
+<body data-ui-mode="simple">
   <header class="topbar">
     <div class="topbar-title">
       <h1>Leather Defect Plotter</h1>
-      <p class="subtitle">Stop belt &rarr; Inspect hide &rarr; Export G-code for plotter</p>
+      <p class="subtitle">
+        <span class="adv-only">Stop belt &rarr; Inspect hide &rarr; Export G-code for plotter</span>
+        <span class="simple-only">Upload or capture a hide image to detect defects</span>
+      </p>
     </div>
     <div class="topbar-right">
-      <span id="device-badge" class="pill">Device: --</span>
-      <span id="cal-badge" class="pill">Scale: --</span>
-      <span id="models-badge" class="pill">Models: none</span>
-      <button type="button" id="unload-models-btn" class="btn compact" disabled>Unload Models</button>
+      <span id="device-badge" class="pill adv-only">Device: --</span>
+      <span id="cal-badge" class="pill adv-only">Scale: --</span>
+      <span id="models-badge" class="pill adv-only">Models: none</span>
+      <button type="button" id="unload-models-btn" class="btn compact adv-only" disabled>Unload Models</button>
       <span id="status-live" class="status-pill" role="status" aria-live="polite">Ready</span>
+      <div class="mode-toggle" role="group" aria-label="Interface mode">
+        <button type="button" class="mode-btn" id="ui-mode-simple" data-ui-mode-btn="simple" aria-pressed="true">Simple</button>
+        <button type="button" class="mode-btn" id="ui-mode-advanced" data-ui-mode-btn="advanced" aria-pressed="false">Advanced</button>
+      </div>
     </div>
   </header>
 
@@ -26,7 +33,10 @@
     <!-- LEFT SIDEBAR -->
     <aside class="sidebar" aria-label="Controls">
       <form id="inspect-form" class="card" novalidate>
-        <h2>1. Capture &amp; Model</h2>
+        <h2>
+          <span class="adv-only">1. Capture &amp; Model</span>
+          <span class="simple-only">Select Hide Image</span>
+        </h2>
 
         <div class="tabs" role="tablist" aria-label="Image source">
           <button type="button" role="tab" id="src-tab-sample" aria-selected="true" data-source-mode="sample">Sample</button>
@@ -44,19 +54,23 @@
 
         <div id="src-panel-upload" role="tabpanel" aria-labelledby="src-tab-upload" hidden>
           <div class="field">
-            <label for="image-file">Upload stopped-belt image</label>
+            <label for="image-file">
+              <span class="adv-only">Upload stopped-belt image</span>
+              <span class="simple-only">Upload hide photo</span>
+            </label>
             <input type="file" id="image-file" name="image" accept="image/png,image/jpeg,image/webp,image/avif,image/bmp">
+            <p class="hint simple-only">Choose an image file of the leather hide (PNG, JPG, WebP).</p>
           </div>
         </div>
 
         <div id="src-panel-camera" role="tabpanel" aria-labelledby="src-tab-camera" hidden>
           <video id="webcam-video" autoplay playsinline muted></video>
-          <p id="camera-hint" class="hint">Start browser camera or grab USB camera index.</p>
+          <p id="camera-hint" class="hint">Start browser camera<span class="adv-only"> or grab USB camera index</span>.</p>
           <div class="row-2">
             <button type="button" id="start-webcam-btn" class="btn">Start Cam</button>
             <button type="button" id="capture-webcam-btn" class="btn">Capture</button>
           </div>
-          <div class="row-2">
+          <div class="row-2 adv-only">
             <div class="field">
               <label for="cv-cam-index">USB index</label>
               <input type="number" id="cv-cam-index" min="0" max="16" step="1" value="0">
@@ -67,18 +81,18 @@
           </div>
         </div>
 
-        <div class="field">
+        <div class="field adv-only">
           <label for="preset-select">Detection preset</label>
           <select id="preset-select" name="preset"></select>
           <p id="preset-desc" class="hint"></p>
         </div>
 
-        <div class="field">
+        <div class="field adv-only">
           <label for="hide-method-select">Hide isolation</label>
           <select id="hide-method-select" name="hide_method"></select>
         </div>
 
-        <details class="more">
+        <details class="more adv-only">
           <summary>Advanced model options</summary>
           <div class="field">
             <label for="reference-file">Clean reference hide (optional)</label>
@@ -105,11 +119,12 @@
         </details>
 
         <button type="submit" id="run-inspect-btn" class="btn primary full">
-          Inspect &amp; Generate G-Code
+          <span class="adv-only">Inspect &amp; Generate G-Code</span>
+          <span class="simple-only">Run Inspection</span>
         </button>
       </form>
 
-      <form id="calibration-form" class="card" novalidate>
+      <form id="calibration-form" class="card adv-only" novalidate>
         <h2>2. Plotter &amp; Belt Offset</h2>
         <div class="row-2">
           <div class="field">
@@ -183,7 +198,7 @@
         </div>
       </form>
 
-      <form id="gcode-form" class="card" novalidate>
+      <form id="gcode-form" class="card adv-only" novalidate>
         <h2>3. G-Code Options</h2>
         <div class="field">
           <label for="gc-pen-mode">Pen / tool mode</label>
@@ -249,13 +264,20 @@
       <div class="summary-bar card">
         <div><span class="meta-label">Status</span><strong id="kpi-status">--</strong></div>
         <div><span class="meta-label">Defects</span><strong id="kpi-defects">0</strong></div>
-        <div><span class="meta-label">Usable</span><strong id="kpi-usable">--</strong></div>
-        <div><span class="meta-label">Hide</span><strong id="kpi-hide">--</strong></div>
-        <div><span class="meta-label">Time / Mem</span><strong id="kpi-perf">--</strong></div>
+        <div>
+          <span class="meta-label">
+            <span class="adv-only">Usable</span>
+            <span class="simple-only">Usable Leather</span>
+          </span>
+          <strong id="kpi-usable">--</strong>
+        </div>
+        <div class="adv-only"><span class="meta-label">Hide</span><strong id="kpi-hide">--</strong></div>
+        <div class="adv-only"><span class="meta-label">Time / Mem</span><strong id="kpi-perf">--</strong></div>
       </div>
 
       <div class="card viewer-card">
-        <div class="viewer-bar">
+        <h2 class="simple-only viewer-heading">Inspection Result</h2>
+        <div class="viewer-bar adv-only">
           <div class="tabs" role="tablist" aria-label="Result views">
             <button type="button" role="tab" id="view-tab-hud" aria-selected="true" data-view="hud">Inspection</button>
             <button type="button" role="tab" id="view-tab-anomaly" aria-selected="false" data-view="anomaly">Anomaly Map</button>
@@ -383,23 +405,38 @@
 
       <div class="card">
         <div tabindex="0" role="region" aria-labelledby="targets-table-caption" class="table-wrap">
-          <table>
-            <caption id="targets-table-caption">Defects &amp; Plotter Coordinates</caption>
+          <table class="targets-table">
+            <caption id="targets-table-caption">
+              <span class="adv-only">Defects &amp; Plotter Coordinates</span>
+              <span class="simple-only">Detected Defects</span>
+            </caption>
             <thead>
               <tr>
                 <th>ID</th>
-                <th>Class</th>
-                <th>Conf</th>
-                <th>Sources</th>
-                <th>Camera (mm)</th>
-                <th>Plotter (mm)</th>
-                <th>Area (mm&sup2;)</th>
-                <th>Bed</th>
+                <th>
+                  <span class="adv-only">Class</span>
+                  <span class="simple-only">Defect Type</span>
+                </th>
+                <th>
+                  <span class="adv-only">Conf</span>
+                  <span class="simple-only">Confidence</span>
+                </th>
+                <th class="col-adv">Sources</th>
+                <th class="col-adv">Camera (mm)</th>
+                <th class="col-adv">Plotter (mm)</th>
+                <th>
+                  <span class="adv-only">Area (mm&sup2;)</span>
+                  <span class="simple-only">Size (mm&sup2;)</span>
+                </th>
+                <th class="col-adv">Bed</th>
               </tr>
             </thead>
             <tbody id="targets-tbody">
               <tr>
-                <td colspan="8" class="empty-cell">No inspection run yet.</td>
+                <td colspan="8" class="empty-cell">
+                  <span class="adv-only">No inspection run yet.</span>
+                  <span class="simple-only">Run an inspection to see detected defects.</span>
+                </td>
               </tr>
             </tbody>
           </table>
@@ -408,6 +445,6 @@
     </section>
   </main>
 
-  <script src="/static/app.js?v=4"></script>
+  <script src="/static/app.js?v=5"></script>
 </body>
 </html>

@@ -1,7 +1,10 @@
 (() => {
   "use strict";
 
+  const UI_MODE_STORAGE_KEY = "ldp_ui_mode";
+
   const state = {
+    uiMode: "simple",
     presets: [],
     sourceMode: "sample",
     currentImageUri: null,
@@ -24,6 +27,7 @@
     modelsBadge: document.getElementById("models-badge"),
     unloadModelsBtn: document.getElementById("unload-models-btn"),
     statusLive: document.getElementById("status-live"),
+    modeBtns: Array.from(document.querySelectorAll("[data-ui-mode-btn]")),
     inspectForm: document.getElementById("inspect-form"),
     calForm: document.getElementById("calibration-form"),
     gcodeForm: document.getElementById("gcode-form"),
@@ -143,6 +147,39 @@
   function setStatus(text, tone = "ok") {
     els.statusLive.textContent = text;
     els.statusLive.dataset.tone = tone;
+  }
+
+  function syncKpiStatusDisplay(data) {
+    if (!data) return;
+    if (state.uiMode === "simple") {
+      els.kpiStatus.textContent = data.total_defects > 0 ? "Defects Found" : "Clean";
+    } else {
+      els.kpiStatus.textContent = data.status;
+    }
+    els.kpiStatus.dataset.tone = data.total_defects > 0 ? "warn" : "ok";
+  }
+
+  function setUiMode(mode, { persist = true } = {}) {
+    const normalized = mode === "advanced" ? "advanced" : "simple";
+    state.uiMode = normalized;
+    document.body.dataset.uiMode = normalized;
+    for (const btn of els.modeBtns) {
+      btn.setAttribute("aria-pressed", String(btn.dataset.uiModeBtn === normalized));
+    }
+    if (persist) {
+      try {
+        window.localStorage.setItem(UI_MODE_STORAGE_KEY, normalized);
+      } catch (_) {
+        // Ignore storage errors in restricted contexts
+      }
+    }
+    if (normalized === "simple") {
+      if (state.pickMode) cancelPickMode();
+      switchView("hud");
+    }
+    if (state.lastResult) {
+      syncKpiStatusDisplay(state.lastResult);
+    }
   }
 
   function syncModelStatusUI(ms) {
@@ -394,27 +431,46 @@
 
   function renderDefectTable(defects) {
     if (!defects || defects.length === 0) {
-      els.targetsTbody.innerHTML = '<tr><td colspan="8" class="empty-cell">Clean hide — 0 defects to mark.</td></tr>';
+      els.targetsTbody.innerHTML =
+        '<tr><td colspan="8" class="empty-cell">' +
+        '<span class="adv-only">Clean hide — 0 defects to mark.</span>' +
+        '<span class="simple-only">Clean hide — no defects found.</span>' +
+        "</td></tr>";
       return;
     }
     els.targetsTbody.innerHTML = "";
     for (const d of defects) {
       const tr = document.createElement("tr");
+      const confNum = Number(d.confidence);
       const cells = [
         `#${d.defect_id}`,
         d.label,
-        Number(d.confidence).toFixed(2),
+        confNum.toFixed(2),
         (d.sources || []).join(", "),
         `(${d.camera_centroid_mm[0].toFixed(1)}, ${d.camera_centroid_mm[1].toFixed(1)})`,
         `(${d.plotter_centroid_mm[0].toFixed(1)}, ${d.plotter_centroid_mm[1].toFixed(1)})`,
         Number(d.area_mm2).toFixed(1),
         d.out_of_bounds ? "CLAMPED (OOB)" : "Inside bed",
       ];
+      const advCols = new Set([3, 4, 5, 7]);
       cells.forEach((val, idx) => {
         const td = document.createElement(idx === 0 ? "th" : "td");
-        td.textContent = val;
+        if (idx === 2) {
+          const advSpan = document.createElement("span");
+          advSpan.className = "adv-only";
+          advSpan.textContent = val;
+          const simpleSpan = document.createElement("span");
+          simpleSpan.className = "simple-only";
+          simpleSpan.textContent = `${Math.round(confNum * 100)}%`;
+          td.append(advSpan, simpleSpan);
+        } else {
+          td.textContent = val;
+        }
+        if (advCols.has(idx)) {
+          td.classList.add("col-adv");
+        }
         if (idx === 7) {
-          td.className = d.out_of_bounds ? "pill-warn" : "pill-ok";
+          td.classList.add(d.out_of_bounds ? "pill-warn" : "pill-ok");
         }
         tr.appendChild(td);
       });
@@ -438,7 +494,7 @@
     state.currentImageUri = data.hud_image;
     drawCameraCanvas();
 
-    els.kpiStatus.textContent = data.status;
+    syncKpiStatusDisplay(data);
     els.kpiDefects.textContent = String(data.total_defects);
     els.kpiUsable.textContent = `${data.usable_leather_pct}%`;
     els.kpiHide.textContent = `${data.hide_info.method} (${data.hide_info.hide_area_pct}%)`;
@@ -459,7 +515,14 @@
 
     updateGcodeViews(data);
     if (data.model_status) syncModelStatusUI(data.model_status);
-    setStatus(`Done (${data.preset}): ${data.total_defects} defect(s) in ${(data.total_latency_ms / 1000).toFixed(2)}s`, "ok");
+    if (state.uiMode === "simple") {
+      setStatus(
+        data.total_defects > 0 ? `Done: ${data.total_defects} defect(s) found` : "Done: Clean hide",
+        "ok"
+      );
+    } else {
+      setStatus(`Done (${data.preset}): ${data.total_defects} defect(s) in ${(data.total_latency_ms / 1000).toFixed(2)}s`, "ok");
+    }
   }
 
   async function loadSamplePreview(sampleName) {
@@ -614,7 +677,12 @@
     }
 
     els.runInspectBtn.disabled = true;
-    setStatus(`Inspecting (${els.presetSelect.value})… please wait`, "busy");
+    setStatus(
+      state.uiMode === "simple"
+        ? "Inspecting hide… please wait"
+        : `Inspecting (${els.presetSelect.value})… please wait`,
+      "busy"
+    );
     try {
       const res = await fetch("/api/inspect", { method: "POST", body: fd });
       if (!res.ok) {
@@ -858,6 +926,15 @@
   }
 
   async function init() {
+    let savedMode = "simple";
+    try {
+      const stored = window.localStorage.getItem(UI_MODE_STORAGE_KEY);
+      if (stored === "advanced" || stored === "simple") savedMode = stored;
+    } catch (_) {
+      // Ignore storage errors
+    }
+    setUiMode(savedMode, { persist: false });
+
     const res = await fetch("/api/health");
     const info = await res.json();
     els.deviceBadge.textContent = `Device: ${info.device.toUpperCase()}`;
@@ -964,6 +1041,10 @@
   }
 
   // Event listeners
+  els.modeBtns.forEach((btn) => {
+    btn.addEventListener("click", () => setUiMode(btn.dataset.uiModeBtn));
+  });
+
   els.sourceTabs.forEach((tab) => {
     tab.addEventListener("click", () => switchSourceMode(tab.dataset.sourceMode));
   });
